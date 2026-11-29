@@ -102,6 +102,13 @@ function shellCall(id: string) {
   };
 }
 
+/** The `resource` of each review request, in call order. */
+function reviewedResources(review: { mock: { calls: unknown[][] } }): Record<string, unknown>[] {
+  return review.mock.calls.map(
+    (call) => (call[0] as { resource: Record<string, unknown> }).resource,
+  );
+}
+
 function shellAsk(id: string) {
   return askEvent({
     agent: "explore",
@@ -470,13 +477,78 @@ describe("V2 plugin (opencode 2.x)", () => {
     expect(hooks["tool.execute.before"]).toBeDefined();
   });
 
-  it("does not register the tool hook in on-ask mode", async () => {
+  it("never reviews a tool call in on-ask mode", async () => {
     const { context, hooks } = createContext({ options: { mode: "on-ask" } });
-    const { plugin } = createPlugin({ verdict: "allow" });
+    const { plugin, review } = createPlugin({ verdict: "deny" });
     await plugin.setup(context as never);
 
     expect(hooks["permission.evaluate"]).toBeDefined();
-    expect(hooks["tool.execute.before"]).toBeUndefined();
+    expect(hooks["tool.execute.before"]).toBeDefined();
+    await hooks["tool.execute.before"]?.(shellCall("call-1"));
+    await hooks["tool.execute.after"]?.(shellCall("call-1"));
+    expect(review).not.toHaveBeenCalled();
+  });
+
+  it("reviews a shell ask with the directory its call runs in", async () => {
+    const { context, hooks } = createContext();
+    const { plugin, review } = createPlugin({ verdict: "allow" });
+    await plugin.setup(context as never);
+
+    const relative = { ...shellCall("call-1"), input: { command: "ls", workdir: "sub/dir" } };
+    const absolute = { ...shellCall("call-2"), input: { command: "ls", workdir: "/opt/plugin" } };
+    const none = shellCall("call-3");
+    for (const call of [relative, absolute, none]) await hooks["tool.execute.before"]?.(call);
+    for (const id of ["call-1", "call-2", "call-3"]) {
+      await hooks["permission.evaluate"]?.(shellAsk(id));
+    }
+
+    expect(reviewedResources(review).map((resource) => resource.workdir)).toEqual([
+      "/workspace/sub/dir",
+      "/opt/plugin",
+      "/workspace",
+    ]);
+  });
+
+  it("reads the working directory a later hook rewrote before the ask", async () => {
+    const { context, hooks } = createContext();
+    const { plugin, review } = createPlugin({ verdict: "allow" });
+    await plugin.setup(context as never);
+
+    const call = { ...shellCall("call-1"), input: { command: "ls", workdir: "/first" } };
+    await hooks["tool.execute.before"]?.(call);
+    call.input.workdir = "/rewritten";
+    await hooks["permission.evaluate"]?.(shellAsk("call-1"));
+
+    expect(review).toHaveBeenCalledWith(
+      expect.objectContaining({ resource: expect.objectContaining({ workdir: "/rewritten" }) }),
+    );
+  });
+
+  it("reviews an ask without a working directory when its call is unknown, finished or stale", async () => {
+    vi.useFakeTimers();
+    try {
+      const { context, hooks } = createContext();
+      const { plugin, review } = createPlugin({ verdict: "allow" });
+      await plugin.setup(context as never);
+
+      await hooks["permission.evaluate"]?.(shellAsk("never-started"));
+      await hooks["tool.execute.before"]?.(shellCall("finished"));
+      await hooks["tool.execute.after"]?.(shellCall("finished"));
+      await hooks["permission.evaluate"]?.(shellAsk("finished"));
+      await hooks["tool.execute.before"]?.(shellCall("stale"));
+      vi.advanceTimersByTime(45_000);
+      await hooks["permission.evaluate"]?.(shellAsk("stale"));
+      // Not a shell ask, so no directory applies.
+      await hooks["tool.execute.before"]?.({ ...shellCall("read"), tool: "read" });
+      await hooks["permission.evaluate"]?.({ ...shellAsk("read"), action: "read" });
+
+      expect(review).toHaveBeenCalledTimes(4);
+      for (const resource of reviewedResources(review)) {
+        expect(resource).not.toHaveProperty("workdir");
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("only bridges native asks with explicit V2 opt-in", async () => {

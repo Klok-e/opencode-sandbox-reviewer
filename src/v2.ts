@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { resolve } from "node:path";
 
 import type { Agent, Plugin } from "@opencode/plugin";
 
@@ -21,7 +22,7 @@ import {
   parentIdentifier,
 } from "./session-root.js";
 import type { PluginDependencies } from "./shared.js";
-import { reviewAsk, reviewForApproval, reviewToolCallOrThrow } from "./shared.js";
+import { isRecord, reviewAsk, reviewForApproval, reviewToolCallOrThrow } from "./shared.js";
 
 /**
  * V2 plugin API (opencode 2.x, `@opencode/plugin`): a `setup(context)` entrypoint
@@ -281,6 +282,35 @@ export function createV2Plugin(dependencies: PluginDependencies): Plugin.Plugin 
       >();
       const grantLifetimeMs = 45_000;
 
+      /**
+       * The live input of each pending call, so an ask can be reviewed with the
+       * context its permission request leaves out: a `shell` ask carries the
+       * parsed commands but not the directory they run in. Recorded before the
+       * permission check and read when the ask is reviewed, so a later hook's
+       * rewrite of the input is what the reviewer sees.
+       */
+      const pendingCalls = new Map<string, { input: unknown; expiresAt: number }>();
+      const pendingCallLifetimeMs = 45_000;
+
+      /** The absolute directory a pending `shell` call runs in, when known. */
+      const shellWorkdir = (ask: NativeAskRequest): string | undefined => {
+        if (ask.action !== "shell" || ask.source?.type !== "tool") return undefined;
+        const call = pendingCalls.get(
+          grantKey({
+            sessionID: ask.sessionID,
+            messageID: ask.source.messageID,
+            id: ask.source.id,
+          }),
+        );
+        if (call === undefined || Date.now() >= call.expiresAt || !isRecord(call.input)) {
+          return undefined;
+        }
+        const { workdir } = call.input;
+        return typeof workdir === "string" && workdir.trim() !== ""
+          ? resolve(context.location.directory, workdir)
+          : context.location.directory;
+      };
+
       const guardsMissingPath = configuration.nonexistentPath === "deny";
       const reviewsAsks = configuration.mode === "on-ask";
       const reviewsNativeAsks =
@@ -319,15 +349,21 @@ export function createV2Plugin(dependencies: PluginDependencies): Plugin.Plugin 
        * non-approval settles the ask only when `unapprovedAsk` says so. The
        * relayed reason is what the requesting session reads at the denial site.
        */
-      const settleAsk = async (ask: AskRequest): Promise<AskSettlement | undefined> => {
+      const settleAsk = async (ask: NativeAskRequest): Promise<AskSettlement | undefined> => {
         const intent = await tracker.begin(ask.sessionID);
+        const workdir = shellWorkdir(ask);
         const outcome = await reviewAsk({
           reviewer,
           request: {
             source: "permission-request",
             sessionID: ask.sessionID,
             action: ask.action,
-            resource: { resources: ask.resources, metadata: ask.metadata },
+            resource: {
+              resources: ask.resources,
+              metadata: ask.metadata,
+              // Relative paths in the commands resolve against this, not the project root.
+              ...(workdir === undefined ? {} : { workdir }),
+            },
             ...(await intent.context()),
             model: await sessionModel(ask.sessionID),
           },
@@ -459,6 +495,25 @@ export function createV2Plugin(dependencies: PluginDependencies): Plugin.Plugin 
           ) {
             throw new Error("Tool call changed after auto-review approval.");
           }
+        });
+      }
+
+      // In on-ask a call is only recorded, never reviewed, so the ask it raises
+      // can be reviewed with its working directory.
+      if (reviewsAsks) {
+        await context.tool.hook("execute.before", (event) => {
+          const now = Date.now();
+          for (const [key, call] of pendingCalls) {
+            if (now >= call.expiresAt) pendingCalls.delete(key);
+          }
+          if (event.tool !== "shell") return;
+          pendingCalls.set(grantKey(event), {
+            input: event.input,
+            expiresAt: now + pendingCallLifetimeMs,
+          });
+        });
+        await context.tool.hook("execute.after", (event) => {
+          pendingCalls.delete(grantKey(event));
         });
       }
 
