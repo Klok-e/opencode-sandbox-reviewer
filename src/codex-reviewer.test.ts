@@ -30,6 +30,8 @@ function configuration(agent: Record<string, unknown> = {}, timeoutMs?: number) 
   });
 }
 
+const noMcpServers = async (): Promise<string[]> => [];
+
 type Calls = {
   codex: CodexOptions[];
   threads: ThreadOptions[];
@@ -88,6 +90,7 @@ describe("CodexReviewer", () => {
       configuration: configuration({ model: "gpt-5.6-codex" }),
       directory: project,
       loadCodex: async () => codex,
+      listMcpServers: async () => ["rider", "node_repl"],
       recordUsage: (record) => records.push(record),
       project: "project-id",
     });
@@ -105,6 +108,13 @@ describe("CodexReviewer", () => {
           `projects={ ${ancestors
             .map((path) => `${JSON.stringify(path)} = { trust_level = "untrusted" }`)
             .join(", ")} }`,
+          // Nor may the user's own MCP servers, plugins, hooks or memories.
+          "features.plugins=false",
+          "features.apps=false",
+          "features.hooks=false",
+          "features.memories=false",
+          "mcp_servers.rider.enabled=false",
+          "mcp_servers.node_repl.enabled=false",
         ],
       },
     ]);
@@ -148,6 +158,7 @@ describe("CodexReviewer", () => {
         configuration: configuration(),
         directory: link,
         loadCodex: async () => codex,
+        listMcpServers: noMcpServers,
       });
 
       await reviewer.review(request);
@@ -171,6 +182,7 @@ describe("CodexReviewer", () => {
     const reviewer = new CodexReviewer({
       configuration: configuration(),
       directory: "/work/project",
+      listMcpServers: noMcpServers,
       loadCodex: async () => codex,
     });
 
@@ -183,6 +195,7 @@ describe("CodexReviewer", () => {
     const reviewer = new CodexReviewer({
       configuration: configuration(),
       directory: "/work/project",
+      listMcpServers: noMcpServers,
       loadCodex: async () =>
         fakeCodex({ run: async () => Promise.reject(new Error("turn failed")) }),
       recordUsage: (record) => records.push(record),
@@ -197,6 +210,7 @@ describe("CodexReviewer", () => {
     const reviewer = new CodexReviewer({
       configuration: configuration({}, 20),
       directory: "/work/project",
+      listMcpServers: noMcpServers,
       loadCodex: async () =>
         fakeCodex({
           run: (options) => {
@@ -217,6 +231,7 @@ describe("CodexReviewer", () => {
     const reviewer = new CodexReviewer({
       configuration: configuration({ maxInputBytes: 1_000 }),
       directory: "/work/project",
+      listMcpServers: noMcpServers,
       loadCodex: async () => codex,
     });
 
@@ -232,6 +247,7 @@ describe("CodexReviewer", () => {
     const reviewer = new CodexReviewer({
       configuration: configuration({ codexSdk: { path: "/opt/codex-sdk" } }),
       directory: "/work/project",
+      listMcpServers: noMcpServers,
       loadCodex: async (input) => {
         loads.push(input);
         return codex;
@@ -241,6 +257,34 @@ describe("CodexReviewer", () => {
     await reviewer.review(request);
     await reviewer.review(request);
     expect(loads).toEqual([{ sdkPath: "/opt/codex-sdk" }]);
+  });
+
+  it("fails the review rather than run with an MCP server it cannot disable", async () => {
+    const codex = fakeCodex();
+    const reviewer = new CodexReviewer({
+      configuration: configuration(),
+      directory: "/work/project",
+      loadCodex: async () => codex,
+      listMcpServers: async () => ["dotted.name"],
+    });
+
+    await expect(reviewer.review(request)).rejects.toThrow(
+      'Cannot disable Codex MCP server "dotted.name" for the review.',
+    );
+    expect(codex.runs).toHaveLength(0);
+  });
+
+  it("fails the review when the MCP servers cannot be listed", async () => {
+    const codex = fakeCodex();
+    const reviewer = new CodexReviewer({
+      configuration: configuration(),
+      directory: "/work/project",
+      loadCodex: async () => codex,
+      listMcpServers: async () => Promise.reject(new Error("codex not found")),
+    });
+
+    await expect(reviewer.review(request)).rejects.toThrow("codex not found");
+    expect(codex.runs).toHaveLength(0);
   });
 
   it("refuses a configuration for another runtime", () => {

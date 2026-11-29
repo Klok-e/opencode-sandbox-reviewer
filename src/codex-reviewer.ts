@@ -1,5 +1,7 @@
+import { execFile } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { promisify } from "node:util";
 
 import type { CodexOptions, RunResult, ThreadOptions, TurnOptions } from "@openai/codex-sdk";
 
@@ -13,6 +15,7 @@ import {
   type ReviewVerdict,
 } from "./reviewer.js";
 import { importSdk } from "./sdk-loader.js";
+import { isRecord } from "./shared.js";
 import type { UsageRecorder } from "./usage.js";
 
 const sdkPackage = "@openai/codex-sdk";
@@ -50,12 +53,14 @@ export class CodexReviewer implements Reviewer {
   readonly #loadCodex: (input: { sdkPath?: string }) => Promise<CreateCodex>;
   readonly #recordUsage: UsageRecorder | undefined;
   readonly #project: string;
+  readonly #listMcpServers: () => Promise<string[]>;
   #codex: Promise<CreateCodex> | undefined;
 
   constructor(input: {
     configuration: PluginConfiguration;
     directory: string;
     loadCodex?: (input: { sdkPath?: string }) => Promise<CreateCodex>;
+    listMcpServers?: () => Promise<string[]>;
     recordUsage?: UsageRecorder;
     project?: string;
   }) {
@@ -68,6 +73,7 @@ export class CodexReviewer implements Reviewer {
     this.#model = agent.model;
     this.#sdkPath = agent.sdkPath;
     this.#loadCodex = input.loadCodex ?? loadCodex;
+    this.#listMcpServers = input.listMcpServers ?? listUserMcpServers;
     this.#recordUsage = input.recordUsage;
     this.#project = input.project ?? "";
   }
@@ -99,6 +105,7 @@ export class CodexReviewer implements Reviewer {
       configuration: this.#configuration,
     });
     const createCodex = await this.#createCodex();
+    const isolation = userExtensionsOverrides(await this.#listMcpServers());
     const codex = createCodex({
       config: {
         developer_instructions: codexReviewerInstructions,
@@ -107,7 +114,7 @@ export class CodexReviewer implements Reviewer {
       },
       // So is its `.codex/config.toml`, which could add MCP servers that run
       // outside the read-only sandbox. See `untrustedProjectsOverride`.
-      configOverrides: [untrustedProjectsOverride(this.#directory)],
+      configOverrides: [untrustedProjectsOverride(this.#directory), ...isolation],
     });
     const thread = codex.startThread({
       ...(this.#model === undefined ? {} : { model: this.#model }),
@@ -185,6 +192,52 @@ function untrustedProjectsOverride(directory: string): string {
       `${JSON.stringify(path).replaceAll("\x7f", "\\u007F")} = { trust_level = "untrusted" }`,
   );
   return `projects={ ${entries.join(", ")} }`;
+}
+
+/**
+ * Overrides that keep the user's own Codex extensions out of the review. MCP
+ * servers and plugins run outside the read-only sandbox, and with
+ * `approvalPolicy: "never"` nothing would stop a reviewer steered by the
+ * reviewed operation from calling them; hooks and memories act on the user's
+ * Codex state. Assigning an empty `mcp_servers` table merges into the user's
+ * config instead of replacing it, so each server is disabled by name.
+ * `-c` splits keys on `.` without honouring quotes, so a name that is not a
+ * bare TOML key cannot be disabled and fails the review instead.
+ */
+export function userExtensionsOverrides(mcpServers: readonly string[]): string[] {
+  const overrides = [
+    "features.plugins=false",
+    "features.apps=false",
+    "features.hooks=false",
+    "features.memories=false",
+  ];
+  for (const name of mcpServers) {
+    if (!/^[A-Za-z0-9_-]+$/.test(name)) {
+      throw new Error(`Cannot disable Codex MCP server ${JSON.stringify(name)} for the review.`);
+    }
+    overrides.push(`mcp_servers.${name}.enabled=false`);
+  }
+  return overrides;
+}
+
+/**
+ * The MCP servers the user's Codex config declares across every layer,
+ * plugin-provided ones excluded since `features.plugins=false` removes those.
+ */
+async function listUserMcpServers(): Promise<string[]> {
+  const { stdout } = await promisify(execFile)(
+    "codex",
+    ["-c", "features.plugins=false", "mcp", "list", "--json"],
+    { timeout: 10_000 },
+  );
+  const servers: unknown = JSON.parse(stdout);
+  if (!Array.isArray(servers)) throw new Error("Unexpected `codex mcp list --json` output.");
+  return servers.map((server: unknown) => {
+    if (!isRecord(server) || typeof server.name !== "string") {
+      throw new Error("Unexpected `codex mcp list --json` output.");
+    }
+    return server.name;
+  });
 }
 
 type Usage = { inputTokens: number | null; outputTokens: number | null };
