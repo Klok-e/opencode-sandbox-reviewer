@@ -4,7 +4,13 @@ import { dirname, join, parse } from "node:path";
 import type { CodexOptions, ThreadOptions, TurnOptions } from "@openai/codex-sdk";
 import { describe, expect, it, onTestFinished } from "vite-plus/test";
 
-import { CodexReviewer, type CreateCodex, loadCodex } from "./codex-reviewer.js";
+import {
+  CodexReviewer,
+  type CreateCodex,
+  loadCodex,
+  parseMcpServerList,
+  type RunCodexCli,
+} from "./codex-reviewer.js";
 import { parsePluginConfiguration } from "./config.js";
 import { OversizeError, type ReviewRequest } from "./reviewer.js";
 import { testProjectDirectory as testDirectory } from "./test-directory.js";
@@ -30,7 +36,19 @@ function configuration(agent: Record<string, unknown> = {}, timeoutMs?: number) 
   });
 }
 
-const noMcpServers = async (): Promise<string[]> => [];
+const codexBinary = "/opt/codex/bin/codex";
+const findCodexBinary = async () => codexBinary;
+const noMcpServers: RunCodexCli = async () => "[]";
+
+/** A Codex CLI whose `mcp list --json` answers `stdout`, recording each run. */
+function fakeCli(stdout: string): RunCodexCli & { runs: Parameters<RunCodexCli>[0][] } {
+  const runs: Parameters<RunCodexCli>[0][] = [];
+  const run: RunCodexCli = async (input) => {
+    runs.push(input);
+    return stdout;
+  };
+  return Object.assign(run, { runs });
+}
 
 type Calls = {
   codex: CodexOptions[];
@@ -86,11 +104,13 @@ describe("CodexReviewer", () => {
     }
     expect(ancestors[0]).toBe(project);
     expect(ancestors.at(-1)).toBe(parse(project).root);
+    const cli = fakeCli('[{"name":"rider","enabled":true},{"name":"node_repl","enabled":true}]');
     const reviewer = new CodexReviewer({
       configuration: configuration({ model: "gpt-5.6-codex" }),
       directory: project,
       loadCodex: async () => codex,
-      listMcpServers: async () => ["rider", "node_repl"],
+      findCodexBinary,
+      runCodexCli: cli,
       recordUsage: (record) => records.push(record),
       project: "project-id",
     });
@@ -100,19 +120,34 @@ describe("CodexReviewer", () => {
       reason: "tests only",
     });
 
+    // The project's .codex/config.toml (and its MCP servers) must not load.
+    const untrusted = `projects={ ${ancestors
+      .map((path) => `${JSON.stringify(path)} = { trust_level = "untrusted" }`)
+      .join(", ")} }`;
+    // Nor may the user's own plugins, hooks, memories or notify command.
+    const extensions = [
+      "features.plugins=false",
+      "features.apps=false",
+      "features.hooks=false",
+      "features.memories=false",
+      "notify=[]",
+    ];
+    // The servers are listed by the thread's binary, in the thread's directory
+    // and with the thread's overrides, so both see the same config layers.
+    expect(cli.runs).toEqual([
+      {
+        binary: codexBinary,
+        args: [...[untrusted, ...extensions].flatMap((o) => ["-c", o]), "mcp", "list", "--json"],
+        cwd: project,
+      },
+    ]);
     expect(codex.codex).toEqual([
       {
+        codexPathOverride: codexBinary,
         config: expect.objectContaining({ project_doc_max_bytes: 0 }),
-        // The project's .codex/config.toml (and its MCP servers) must not load.
         configOverrides: [
-          `projects={ ${ancestors
-            .map((path) => `${JSON.stringify(path)} = { trust_level = "untrusted" }`)
-            .join(", ")} }`,
-          // Nor may the user's own MCP servers, plugins, hooks or memories.
-          "features.plugins=false",
-          "features.apps=false",
-          "features.hooks=false",
-          "features.memories=false",
+          untrusted,
+          ...extensions,
           "mcp_servers.rider.enabled=false",
           "mcp_servers.node_repl.enabled=false",
         ],
@@ -158,7 +193,8 @@ describe("CodexReviewer", () => {
         configuration: configuration(),
         directory: link,
         loadCodex: async () => codex,
-        listMcpServers: noMcpServers,
+        findCodexBinary,
+        runCodexCli: noMcpServers,
       });
 
       await reviewer.review(request);
@@ -182,7 +218,8 @@ describe("CodexReviewer", () => {
     const reviewer = new CodexReviewer({
       configuration: configuration(),
       directory: "/work/project",
-      listMcpServers: noMcpServers,
+      findCodexBinary,
+      runCodexCli: noMcpServers,
       loadCodex: async () => codex,
     });
 
@@ -195,7 +232,8 @@ describe("CodexReviewer", () => {
     const reviewer = new CodexReviewer({
       configuration: configuration(),
       directory: "/work/project",
-      listMcpServers: noMcpServers,
+      findCodexBinary,
+      runCodexCli: noMcpServers,
       loadCodex: async () =>
         fakeCodex({ run: async () => Promise.reject(new Error("turn failed")) }),
       recordUsage: (record) => records.push(record),
@@ -210,7 +248,8 @@ describe("CodexReviewer", () => {
     const reviewer = new CodexReviewer({
       configuration: configuration({}, 20),
       directory: "/work/project",
-      listMcpServers: noMcpServers,
+      findCodexBinary,
+      runCodexCli: noMcpServers,
       loadCodex: async () =>
         fakeCodex({
           run: (options) => {
@@ -231,7 +270,8 @@ describe("CodexReviewer", () => {
     const reviewer = new CodexReviewer({
       configuration: configuration({ maxInputBytes: 1_000 }),
       directory: "/work/project",
-      listMcpServers: noMcpServers,
+      findCodexBinary,
+      runCodexCli: noMcpServers,
       loadCodex: async () => codex,
     });
 
@@ -247,7 +287,8 @@ describe("CodexReviewer", () => {
     const reviewer = new CodexReviewer({
       configuration: configuration({ codexSdk: { path: "/opt/codex-sdk" } }),
       directory: "/work/project",
-      listMcpServers: noMcpServers,
+      findCodexBinary,
+      runCodexCli: noMcpServers,
       loadCodex: async (input) => {
         loads.push(input);
         return codex;
@@ -265,7 +306,8 @@ describe("CodexReviewer", () => {
       configuration: configuration(),
       directory: "/work/project",
       loadCodex: async () => codex,
-      listMcpServers: async () => ["dotted.name"],
+      findCodexBinary,
+      runCodexCli: fakeCli('[{"name":"dotted.name"}]'),
     });
 
     await expect(reviewer.review(request)).rejects.toThrow(
@@ -280,10 +322,27 @@ describe("CodexReviewer", () => {
       configuration: configuration(),
       directory: "/work/project",
       loadCodex: async () => codex,
-      listMcpServers: async () => Promise.reject(new Error("codex not found")),
+      findCodexBinary,
+      runCodexCli: async () => Promise.reject(new Error("mcp list failed")),
     });
 
-    await expect(reviewer.review(request)).rejects.toThrow("codex not found");
+    await expect(reviewer.review(request)).rejects.toThrow("mcp list failed");
+    expect(codex.runs).toHaveLength(0);
+  });
+
+  it("fails the review when no codex binary is found", async () => {
+    const codex = fakeCodex();
+    const cli = fakeCli("[]");
+    const reviewer = new CodexReviewer({
+      configuration: configuration(),
+      directory: "/work/project",
+      loadCodex: async () => codex,
+      findCodexBinary: async () => Promise.reject(new Error("no codex on PATH")),
+      runCodexCli: cli,
+    });
+
+    await expect(reviewer.review(request)).rejects.toThrow("no codex on PATH");
+    expect(cli.runs).toHaveLength(0);
     expect(codex.runs).toHaveLength(0);
   });
 
@@ -295,6 +354,21 @@ describe("CodexReviewer", () => {
           directory: "/work/project",
         }),
     ).toThrow("The Codex SDK runtime is not configured.");
+  });
+});
+
+describe("parseMcpServerList", () => {
+  it("returns the server names", () => {
+    expect(parseMcpServerList('[{"name":"rider","enabled":true}]')).toEqual(["rider"]);
+    expect(parseMcpServerList("[]")).toEqual([]);
+  });
+
+  it("refuses output it cannot read every server name from", () => {
+    for (const stdout of ["not json", '{"name":"rider"}', '[{"enabled":true}]', '[{"name":7}]']) {
+      expect(() => parseMcpServerList(stdout)).toThrow(
+        "Unexpected `codex mcp list --json` output.",
+      );
+    }
   });
 });
 

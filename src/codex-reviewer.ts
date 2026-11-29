@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
-import { realpathSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { constants, realpathSync } from "node:fs";
+import { access } from "node:fs/promises";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 
 import type { CodexOptions, RunResult, ThreadOptions, TurnOptions } from "@openai/codex-sdk";
@@ -34,6 +35,13 @@ type CodexClient = {
 
 export type CreateCodex = (options: CodexOptions) => CodexClient;
 
+/** Runs the Codex CLI at `binary` and resolves to its stdout. */
+export type RunCodexCli = (input: {
+  binary: string;
+  args: string[];
+  cwd: string;
+}) => Promise<string>;
+
 const codexReviewerInstructions =
   "You are a security reviewer. You may inspect the workspace only by reading files and searching them. Never modify files, access the network, use MCP tools, or delegate work.";
 
@@ -41,7 +49,8 @@ const codexReviewerInstructions =
  * The agent reviewer on Codex through the Codex SDK. Codex inspects the
  * workspace through shell commands, so the session runs in the read-only
  * sandbox without network access, ignores the project's AGENTS.md and
- * `.codex/config.toml`, and never asks for approval: nobody is there to
+ * `.codex/config.toml` and the user's MCP servers, plugins, hooks, memories
+ * and `notify` command, and never asks for approval: nobody is there to
  * answer, and an approved request could run a command outside the read-only
  * sandbox. A command the sandbox blocks simply fails.
  */
@@ -53,14 +62,16 @@ export class CodexReviewer implements Reviewer {
   readonly #loadCodex: (input: { sdkPath?: string }) => Promise<CreateCodex>;
   readonly #recordUsage: UsageRecorder | undefined;
   readonly #project: string;
-  readonly #listMcpServers: () => Promise<string[]>;
+  readonly #findCodexBinary: () => Promise<string>;
+  readonly #runCodexCli: RunCodexCli;
   #codex: Promise<CreateCodex> | undefined;
 
   constructor(input: {
     configuration: PluginConfiguration;
     directory: string;
     loadCodex?: (input: { sdkPath?: string }) => Promise<CreateCodex>;
-    listMcpServers?: () => Promise<string[]>;
+    findCodexBinary?: () => Promise<string>;
+    runCodexCli?: RunCodexCli;
     recordUsage?: UsageRecorder;
     project?: string;
   }) {
@@ -73,7 +84,8 @@ export class CodexReviewer implements Reviewer {
     this.#model = agent.model;
     this.#sdkPath = agent.sdkPath;
     this.#loadCodex = input.loadCodex ?? loadCodex;
-    this.#listMcpServers = input.listMcpServers ?? listUserMcpServers;
+    this.#findCodexBinary = input.findCodexBinary ?? findCodexOnPath;
+    this.#runCodexCli = input.runCodexCli ?? runCodexCli;
     this.#recordUsage = input.recordUsage;
     this.#project = input.project ?? "";
   }
@@ -105,16 +117,30 @@ export class CodexReviewer implements Reviewer {
       configuration: this.#configuration,
     });
     const createCodex = await this.#createCodex();
-    const isolation = userExtensionsOverrides(await this.#listMcpServers());
+    // The listing and the thread share one binary and one set of config
+    // layers, so every server the thread would start is one the listing saw.
+    const binary = await this.#findCodexBinary();
+    const baseOverrides = [
+      // The project's `.codex/config.toml` could add MCP servers that run
+      // outside the read-only sandbox. See `untrustedProjectsOverride`.
+      untrustedProjectsOverride(this.#directory),
+      ...userExtensionsOverrides,
+    ];
+    const servers = parseMcpServerList(
+      await this.#runCodexCli({
+        binary,
+        args: [...baseOverrides.flatMap((override) => ["-c", override]), "mcp", "list", "--json"],
+        cwd: this.#directory,
+      }),
+    );
     const codex = createCodex({
+      codexPathOverride: binary,
       config: {
         developer_instructions: codexReviewerInstructions,
         // The project's AGENTS.md is repository content, not the user's policy.
         project_doc_max_bytes: 0,
       },
-      // So is its `.codex/config.toml`, which could add MCP servers that run
-      // outside the read-only sandbox. See `untrustedProjectsOverride`.
-      configOverrides: [untrustedProjectsOverride(this.#directory), ...isolation],
+      configOverrides: [...baseOverrides, ...mcpServerOverrides(servers)],
     });
     const thread = codex.startThread({
       ...(this.#model === undefined ? {} : { model: this.#model }),
@@ -195,49 +221,82 @@ function untrustedProjectsOverride(directory: string): string {
 }
 
 /**
- * Overrides that keep the user's own Codex extensions out of the review. MCP
- * servers and plugins run outside the read-only sandbox, and with
- * `approvalPolicy: "never"` nothing would stop a reviewer steered by the
- * reviewed operation from calling them; hooks and memories act on the user's
- * Codex state. Assigning an empty `mcp_servers` table merges into the user's
- * config instead of replacing it, so each server is disabled by name.
- * `-c` splits keys on `.` without honouring quotes, so a name that is not a
- * bare TOML key cannot be disabled and fails the review instead.
+ * Overrides that keep the user's own Codex extensions out of the review.
+ * Plugins (and the MCP servers they bring) and `notify` commands run outside
+ * the read-only sandbox, and with `approvalPolicy: "never"` nothing would stop
+ * a reviewer steered by the reviewed operation from using them; hooks and
+ * memories act on the user's Codex state. The user's own MCP servers are
+ * disabled separately, by name (`mcpServerOverrides`).
  */
-export function userExtensionsOverrides(mcpServers: readonly string[]): string[] {
-  const overrides = [
-    "features.plugins=false",
-    "features.apps=false",
-    "features.hooks=false",
-    "features.memories=false",
-  ];
-  for (const name of mcpServers) {
+export const userExtensionsOverrides: readonly string[] = [
+  "features.plugins=false",
+  "features.apps=false",
+  "features.hooks=false",
+  "features.memories=false",
+  "notify=[]",
+];
+
+/**
+ * Disables each listed MCP server. Assigning an empty `mcp_servers` table
+ * merges into the user's config instead of replacing it, hence one override
+ * per server. `-c` splits keys on `.` without honouring quotes, so a name that
+ * is not a bare TOML key cannot be disabled and fails the review instead.
+ */
+export function mcpServerOverrides(servers: readonly string[]): string[] {
+  return servers.map((name) => {
     if (!/^[A-Za-z0-9_-]+$/.test(name)) {
       throw new Error(`Cannot disable Codex MCP server ${JSON.stringify(name)} for the review.`);
     }
-    overrides.push(`mcp_servers.${name}.enabled=false`);
+    return `mcp_servers.${name}.enabled=false`;
+  });
+}
+
+const unexpectedMcpList = "Unexpected `codex mcp list --json` output.";
+
+/** The server names in `codex mcp list --json` output. */
+export function parseMcpServerList(stdout: string): string[] {
+  let servers: unknown;
+  try {
+    servers = JSON.parse(stdout);
+  } catch (error) {
+    throw new Error(unexpectedMcpList, { cause: error });
   }
-  return overrides;
+  if (!Array.isArray(servers)) throw new Error(unexpectedMcpList);
+  return servers.map((server: unknown) => {
+    if (!isRecord(server) || typeof server.name !== "string") throw new Error(unexpectedMcpList);
+    return server.name;
+  });
 }
 
 /**
- * The MCP servers the user's Codex config declares across every layer,
- * plugin-provided ones excluded since `features.plugins=false` removes those.
+ * The first executable `codex` on PATH. The reviewer runs it for both the MCP
+ * server listing and the review thread (as the SDK's `codexPathOverride`), so
+ * the two cannot read different config layers.
  */
-async function listUserMcpServers(): Promise<string[]> {
-  const { stdout } = await promisify(execFile)(
-    "codex",
-    ["-c", "features.plugins=false", "mcp", "list", "--json"],
-    { timeout: 10_000 },
-  );
-  const servers: unknown = JSON.parse(stdout);
-  if (!Array.isArray(servers)) throw new Error("Unexpected `codex mcp list --json` output.");
-  return servers.map((server: unknown) => {
-    if (!isRecord(server) || typeof server.name !== "string") {
-      throw new Error("Unexpected `codex mcp list --json` output.");
+async function findCodexOnPath(): Promise<string> {
+  for (const directory of (process.env.PATH ?? "").split(delimiter)) {
+    if (directory === "") continue;
+    const candidate = join(directory, process.platform === "win32" ? "codex.exe" : "codex");
+    try {
+      await access(candidate, constants.X_OK);
+      return candidate;
+    } catch {
+      // Not here; keep looking.
     }
-    return server.name;
+  }
+  throw new Error("The Codex reviewer needs the `codex` CLI on PATH.");
+}
+
+async function runCodexCli(input: {
+  binary: string;
+  args: string[];
+  cwd: string;
+}): Promise<string> {
+  const { stdout } = await promisify(execFile)(input.binary, input.args, {
+    cwd: input.cwd,
+    timeout: 10_000,
   });
+  return stdout;
 }
 
 type Usage = { inputTokens: number | null; outputTokens: number | null };
