@@ -102,7 +102,6 @@ type UnknownRootContext = { conversation?: { turns: never[]; incomplete: true } 
 export function createIntentTracker<Context>(input: {
   rootSession(sessionID: string): Promise<string | undefined>;
   conversation(rootSessionID: string): Promise<Context>;
-  conversationEnabled: boolean;
 }): {
   prompted(sessionID: string): void;
   begin(sessionID: string): Promise<ReviewIntent<Context>>;
@@ -128,9 +127,7 @@ export function createIntentTracker<Context>(input: {
       changed: () => (latestPrompt.get(intentSession) ?? 0) > start,
       context: async () =>
         root === undefined
-          ? input.conversationEnabled
-            ? { conversation: { turns: [], incomplete: true } }
-            : {}
+          ? { conversation: { turns: [], incomplete: true } }
           : input.conversation(root),
     };
   };

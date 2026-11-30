@@ -5,11 +5,10 @@ import {
   conversationFromMessages,
   HISTORY_TIMEOUT_MS,
   readConversation,
+  toolCallsFromMessages,
 } from "./conversation.js";
 import type { LivePrompt } from "./conversation.js";
 import { textFromParts } from "./shared.js";
-
-const configuration = { enabled: true, includeAssistant: false };
 
 const user = (text: string, id?: string) => ({ type: "user", text, ...(id ? { id } : {}) });
 const assistant = (text: string, id?: string) => ({
@@ -172,7 +171,7 @@ describe("bounded conversation", () => {
     },
   );
 
-  it("marks compaction without forwarding summaries, tools, reviewer or other session text", () => {
+  it("marks compaction without forwarding summaries, tools or other session text", () => {
     const conversation = conversationFromMessages({
       sessionID: "s",
       includeAssistant: true,
@@ -181,9 +180,10 @@ describe("bounded conversation", () => {
         { type: "compaction" },
         {
           type: "assistant",
-          agent: "auto-approval-reviewer",
-          content: [{ type: "text", text: "reviewer" }],
+          metadata: { summary: true },
+          content: [{ type: "text", text: "summary" }],
         },
+        toolMessage({ content: [toolPart({ name: "shell", input: { command: "echo ok" } })] }),
       ],
     });
     expect(conversation).toEqual({ turns: [], incomplete: true });
@@ -212,13 +212,11 @@ describe("bounded conversation", () => {
       ],
       incomplete: false,
     }));
-    const result = await readConversation({ load, latest: () => live("continue"), configuration });
+    const result = await readConversation({ load, latest: () => live("continue") });
     expect(load).toHaveBeenCalledWith(live("continue"));
     expect(result.userIntent).toBe("continue");
     expect(result.conversation?.turns[0]?.text).toBe("run tests only");
-    expect(
-      (await readConversation({ load, latest: () => live(""), configuration })).userIntent,
-    ).toBe("");
+    expect((await readConversation({ load, latest: () => live("") })).userIntent).toBe("");
   });
 
   it("records selected model-written options without replacing userIntent", async () => {
@@ -270,7 +268,6 @@ describe("bounded conversation", () => {
     const resolved = await readConversation({
       load: async () => conversation,
       latest: () => live("Audit only. No edits yet."),
-      configuration,
     });
     expect(resolved.userIntent).toBe("Audit only. No edits yet.");
     expect(resolved.conversation?.turns).toHaveLength(3);
@@ -424,7 +421,6 @@ describe("bounded conversation", () => {
           includeAssistant: false,
         }),
       latest: () => live("I revoke the permission to edit."),
-      configuration,
     });
     expect(resolved.userIntent).toBe("I revoke the permission to edit.");
     expect(resolved.conversation?.turns.at(-1)?.text).toBe("I revoke the permission to edit.");
@@ -445,7 +441,6 @@ describe("bounded conversation", () => {
       { ignored: true },
       { metadata: { synthetic: true } },
       { metadata: { ignored: true } },
-      { agent: "auto-approval-reviewer" },
     ]) {
       const result = conversationFromMessages({
         messages: [{ type: "assistant", content: [answered], ...exclusion }],
@@ -483,7 +478,6 @@ describe("bounded conversation", () => {
     const resolved = await readConversation({
       load: async () => conversation,
       latest: () => live("stop"),
-      configuration,
     });
     expect(resolved.userIntent).toBe("stop");
   });
@@ -515,7 +509,6 @@ describe("bounded conversation", () => {
           ],
         }),
       latest: () => live("stop"),
-      configuration,
     });
     expect(resolved.userIntent).toBe("stop");
     expect(resolved.conversation?.turns.at(-1)).toEqual({ role: "user", text: "stop" });
@@ -547,7 +540,6 @@ describe("bounded conversation", () => {
     const resolved = await readConversation({
       load: async () => conversation,
       latest: () => live("Stop. No edits."),
-      configuration,
     });
     expect(resolved.userIntent).toBe("Stop. No edits.");
     expect(resolved.conversation?.turns.at(-1)?.text).toBe("Stop. No edits.");
@@ -704,7 +696,6 @@ describe("bounded conversation", () => {
     const result = await readConversation({
       load: async () => conversation,
       latest: () => live("Inspect the repo without editing."),
-      configuration,
     });
     expect(result.userIntent).toBe("Inspect the repo without editing.");
     const turn = result.conversation?.turns.at(-1);
@@ -771,7 +762,6 @@ describe("bounded conversation", () => {
     const result = await readConversation({
       load: async () => conversation,
       latest: () => undefined,
-      configuration,
     });
     expect(result.userIntent).toBeUndefined();
     expect(result.conversation?.turns[0]?.source).toBe("question-answer");
@@ -802,21 +792,8 @@ describe("bounded conversation", () => {
     expect(conversation.turns[0]?.text).toContain('"typedCustomAnswers":[]');
   });
 
-  it("can disable history with no read or invented incompleteness", async () => {
-    const load = vi.fn();
-    expect(
-      await readConversation({
-        load,
-        latest: () => live("current"),
-        configuration: { ...configuration, enabled: false },
-      }),
-    ).toEqual({ userIntent: "current" });
-    expect(load).not.toHaveBeenCalled();
-  });
-
   it("falls back on read failure without cross-session history", async () => {
     const result = await readConversation({
-      configuration,
       latest: () => undefined,
       load: async () => {
         throw new Error("unavailable");
@@ -832,7 +809,6 @@ describe("bounded conversation", () => {
     vi.useFakeTimers();
     try {
       const pending = readConversation({
-        configuration,
         latest: () => live("stop"),
         load: () => new Promise(() => {}),
       });
@@ -844,5 +820,148 @@ describe("bounded conversation", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+const sessionID = "session";
+
+function toolPart(input: { name: string; input: unknown; status?: string }) {
+  return {
+    type: "tool",
+    name: input.name,
+    state: { status: input.status ?? "completed", input: input.input, output: "omitted output" },
+  };
+}
+
+function toolMessage(input: { id?: string; sessionID?: string; content: unknown[] }) {
+  return { type: "assistant", ...input };
+}
+
+function writePart(filePath: string) {
+  return toolPart({ name: "write", input: { filePath } });
+}
+
+describe("toolCallsFromMessages", () => {
+  it("keeps input only after the latest user message, in oldest-first order", () => {
+    const messages = [
+      user("old task", "msg_01"),
+      toolMessage({ id: "msg_02", content: [writePart("old")] }),
+      user("new task", "msg_03"),
+      toolMessage({ id: "msg_04", content: [writePart("first"), writePart("second")] }),
+      toolMessage({ id: "msg_05", content: [writePart("third")] }),
+    ];
+    expect(toolCallsFromMessages({ messages: { data: messages }, sessionID })).toEqual({
+      calls: ["first", "second", "third"].map((filePath) => ({
+        tool: "write",
+        status: "completed",
+        input: { filePath },
+      })),
+      incomplete: false,
+    });
+    expect(
+      toolCallsFromMessages({ messages, sessionID, live: { id: "msg_06", text: "start over" } }),
+    ).toEqual({ calls: [], incomplete: false });
+  });
+
+  it("skips lookups and streaming calls, retaining calls with structured inputs", () => {
+    const lookup = ["read", "glob", "grep", "list", "lsp", "question", "todowrite", "skill"];
+    const messages = [
+      toolMessage({
+        content: [
+          ...lookup.map((name) => toolPart({ name, input: {} })),
+          toolPart({ name: "shell", input: '{"command":', status: "streaming" }),
+          toolPart({ name: "shell", input: { command: "echo ok" }, status: "error" }),
+        ],
+      }),
+    ];
+    expect(toolCallsFromMessages({ messages, sessionID })).toEqual({
+      calls: [{ tool: "shell", status: "error", input: { command: "echo ok" } }],
+      incomplete: false,
+    });
+  });
+
+  it("shortens long strings recursively and marks the context incomplete", () => {
+    const prefix = "x".repeat(1_000);
+    const messages = [
+      toolMessage({
+        content: [toolPart({ name: "write", input: { files: [prefix + "tail", "short"] } })],
+      }),
+    ];
+    expect(toolCallsFromMessages({ messages, sessionID })).toEqual({
+      calls: [
+        {
+          tool: "write",
+          status: "completed",
+          input: { files: [`${prefix}…[4 more characters]`, "short"] },
+        },
+      ],
+      incomplete: true,
+    });
+  });
+
+  it("omits an oversized private-key input in full", () => {
+    const key = "-----BEGIN PRIVATE KEY-----\n".padEnd(1_100, "x");
+    const messages = [
+      toolMessage({
+        content: [toolPart({ name: "write", input: { content: key, filePath: "key.pem" } })],
+      }),
+    ];
+    expect(toolCallsFromMessages({ messages, sessionID })).toEqual({
+      calls: [
+        {
+          tool: "write",
+          status: "completed",
+          input: {
+            content: "[1,100 characters holding a private key left out]",
+            filePath: "key.pem",
+          },
+        },
+      ],
+      incomplete: true,
+    });
+  });
+
+  it.each([
+    { count: 23, size: 10, kept: 20 },
+    { count: 15, size: 990, kept: 11 },
+  ])("keeps the newest $kept of $count calls within both budgets", ({ count, size, kept }) => {
+    const inputs = Array.from({ length: count }, (_, index) => ({
+      filePath: `file-${index}`,
+      content: "x".repeat(size),
+    }));
+    const messages = [
+      toolMessage({ content: inputs.map((input) => toolPart({ name: "write", input })) }),
+    ];
+    const context = toolCallsFromMessages({ messages, sessionID });
+    expect(context.incomplete).toBe(true);
+    expect(context.calls.map((call) => call.input)).toEqual(inputs.slice(-kept));
+    expect(
+      context.calls.reduce((total, call) => total + JSON.stringify(call).length, 0),
+    ).toBeLessThanOrEqual(12_000);
+  });
+
+  it.each([
+    { type: "compaction", sessionID },
+    {
+      type: "assistant",
+      sessionID,
+      metadata: { summary: true },
+      content: [writePart("summarized.txt")],
+    },
+  ])("marks compaction ($type) and ignores calls and prompts from other sessions", (compaction) => {
+    const messages = [
+      user("current task"),
+      toolMessage({ content: [toolPart({ name: "shell", input: { command: "echo ok" } })] }),
+      compaction,
+      { ...user("unrelated"), sessionID: "other" },
+      toolMessage({
+        sessionID: "other",
+        content: [toolPart({ name: "write", input: { filePath: "other.txt" } })],
+      }),
+    ];
+    expect(toolCallsFromMessages({ messages, sessionID })).toEqual({
+      calls: [{ tool: "shell", status: "completed", input: { command: "echo ok" } }],
+      incomplete: true,
+    });
   });
 });

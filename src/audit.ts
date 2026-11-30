@@ -2,7 +2,7 @@ import { constants } from "node:fs";
 import { mkdir, open } from "node:fs/promises";
 import { dirname } from "node:path";
 
-import { type PluginConfiguration, reviewerApiKeys } from "./config.js";
+import type { PluginConfiguration } from "./config.js";
 import { redactSecrets } from "./redaction.js";
 import type { Reviewer, ReviewRequest, ReviewVerdict } from "./reviewer.js";
 import { isRecord } from "./shared.js";
@@ -13,16 +13,13 @@ export const MAX_AUDIT_QUEUE_SIZE = 1_000;
 
 export type AuditLogEntry = {
   timestamp: string;
-  backend: PluginConfiguration["reviewer"]["backend"];
   sessionID: string;
-  source: ReviewRequest["source"];
   action: string;
   command: string | null;
   commandTruncated: boolean;
   verdict: ReviewVerdict["verdict"] | null;
-  confidence: number | null;
   durationMs: number;
-  errorCategory: "timeout" | "http" | "network" | "invalid-response" | "reviewer-error" | null;
+  errorCategory: "timeout" | "invalid-response" | "reviewer-error" | null;
 };
 
 export type AuditLogger = { log(entry: AuditLogEntry): void };
@@ -30,48 +27,40 @@ export type AuditLogger = { log(entry: AuditLogEntry): void };
 function classifyError(error: unknown): AuditLogEntry["errorCategory"] {
   const message = error instanceof Error ? error.message : "";
   if (/timed out/i.test(message)) return "timeout";
-  if (/HTTP \d+/.test(message)) return "http";
-  if (/^(?:Decision|Chat) model request failed\.$/.test(message)) return "network";
   if (/JSON|verdict schema/.test(message)) return "invalid-response";
   return "reviewer-error";
 }
 
 /** Best-effort only. Never redact a prefix of oversized input: a cut token could leak. */
-export function redactCommand(input: { command: string; apiKeys?: string[] }): {
-  command: string;
-  truncated: boolean;
-} {
+export function redactCommand(command: string): { command: string; truncated: boolean } {
   if (
-    input.command.length > MAX_COMMAND_INPUT_BYTES ||
-    Buffer.byteLength(input.command, "utf8") > MAX_COMMAND_INPUT_BYTES
+    command.length > MAX_COMMAND_INPUT_BYTES ||
+    Buffer.byteLength(command, "utf8") > MAX_COMMAND_INPUT_BYTES
   ) {
     return { command: "[OMITTED_OVERSIZED_COMMAND]", truncated: true };
   }
-  const text = redactSecrets({ text: input.command, apiKeys: input.apiKeys });
+  const text = redactSecrets(command);
   return {
     command: text.slice(0, MAX_COMMAND_LENGTH),
     truncated: text.length > MAX_COMMAND_LENGTH,
   };
 }
 
+/** The commands of a shell ask: its parsed commands, one per line. */
 function commandForAudit(input: {
   request: ReviewRequest;
   configuration: PluginConfiguration;
 }): Pick<AuditLogEntry, "command" | "commandTruncated"> {
   const { request, configuration } = input;
+  const resources = isRecord(request.resource) ? request.resource.resources : undefined;
   if (
     configuration.auditLog.includeCommand &&
-    request.action === "bash" &&
-    isRecord(request.resource)
+    request.action.startsWith("shell") &&
+    Array.isArray(resources) &&
+    resources.every((resource) => typeof resource === "string")
   ) {
-    const resource = request.source === "tool-call" ? request.resource : request.resource.metadata;
-    if (isRecord(resource) && typeof resource.command === "string") {
-      const redacted = redactCommand({
-        command: resource.command,
-        apiKeys: reviewerApiKeys(configuration),
-      });
-      return { command: redacted.command, commandTruncated: redacted.truncated };
-    }
+    const redacted = redactCommand(resources.join("\n"));
+    return { command: redacted.command, commandTruncated: redacted.truncated };
   }
   return { command: null, commandTruncated: false };
 }
@@ -93,10 +82,6 @@ export class AuditingReviewer implements Reviewer {
     this.#logger = input.logger;
   }
 
-  isReviewerSession(input: { sessionID: string }): boolean {
-    return this.#reviewer.isReviewerSession(input);
-  }
-
   async review(input: ReviewRequest): Promise<ReviewVerdict> {
     if (!this.#configuration.auditLog.enabled) return this.#reviewer.review(input);
     const start = performance.now();
@@ -113,23 +98,19 @@ export class AuditingReviewer implements Reviewer {
       try {
         this.#logger.log({
           timestamp: new Date().toISOString(),
-          backend: this.#configuration.reviewer.backend,
           sessionID: input.sessionID.slice(0, 256),
-          source: input.source,
           action: input.action.slice(0, 256),
           ...commandForAudit({ request: input, configuration: this.#configuration }),
           verdict: decision?.verdict ?? null,
-          confidence:
-            typeof decision?.confidence === "number" && Number.isFinite(decision.confidence)
-              ? decision.confidence
-              : null,
           durationMs: Math.round(performance.now() - start),
           errorCategory,
         });
       } catch {
         // Even an injected logger must not turn an allow into an error or hide a backend failure.
         if (!this.#warnedLogger) {
-          process.stderr.write("auto-approval-plugin: audit logger failed; entries may be lost\n");
+          process.stderr.write(
+            "opencode-sandbox-reviewer: audit logger failed; entries may be lost\n",
+          );
           this.#warnedLogger = true;
         }
       }
@@ -177,7 +158,7 @@ export function createAuditLogger(input: {
       } catch {
         if (!warnedWrite) {
           process.stderr.write(
-            "auto-approval-plugin: secure audit write failed; entries may be lost\n",
+            "opencode-sandbox-reviewer: secure audit write failed; entries may be lost\n",
           );
           warnedWrite = true;
         }
@@ -196,7 +177,7 @@ export function createAuditLogger(input: {
     log(entry) {
       if (queue.length >= MAX_AUDIT_QUEUE_SIZE) {
         if (!warnedDrop) {
-          process.stderr.write("auto-approval-plugin: audit queue full; dropping entries\n");
+          process.stderr.write("opencode-sandbox-reviewer: audit queue full; dropping entries\n");
           warnedDrop = true;
         }
         return;

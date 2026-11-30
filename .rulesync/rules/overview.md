@@ -11,9 +11,10 @@ cursor: # for cursor-specific rules
 
 # Project Overview
 
-`opencode-auto-approval-plugin` is an [opencode](https://opencode.ai/) plugin that auto-approves
-tool permission requests based on configurable rules. It is published to npm as an ESM + CJS
-package built from `src/index.ts`.
+`opencode-sandbox-reviewer` is an [opencode](https://opencode.ai/) plugin that runs the agent's
+shell commands in an OS sandbox (`@anthropic-ai/sandbox-runtime`) and has a Codex reviewer judge
+every other permission request, including requests to run a command outside the sandbox. It is
+built as an ESM + CJS package from `src/index.ts`.
 
 The repository is scaffolded from
 [dyoshikawa/ts-template](https://github.com/dyoshikawa/ts-template).

@@ -6,18 +6,18 @@ import { promisify } from "node:util";
 
 import type { CodexOptions, RunResult, ThreadOptions, TurnOptions } from "@openai/codex-sdk";
 
-import { agentReviewPrompt } from "./agent-reviewer.js";
 import type { PluginConfiguration } from "./config.js";
 import {
+  OversizeError,
   parseVerdict,
-  recordedReview,
   type Reviewer,
   type ReviewRequest,
   type ReviewVerdict,
+  reviewCheck,
+  reviewerPrompt,
 } from "./reviewer.js";
 import { importSdk } from "./sdk-loader.js";
 import { isRecord } from "./shared.js";
-import type { UsageRecorder } from "./usage.js";
 
 const sdkPackage = "@openai/codex-sdk";
 /**
@@ -29,7 +29,7 @@ const minimumSdkVersion = "0.163.0";
 /** The subset of the SDK's `Codex` class the reviewer uses. */
 type CodexClient = {
   startThread(options: ThreadOptions): {
-    run(input: string, options: TurnOptions): Promise<Pick<RunResult, "finalResponse" | "usage">>;
+    run(input: string, options: TurnOptions): Promise<Pick<RunResult, "finalResponse">>;
   };
 };
 
@@ -46,7 +46,31 @@ const codexReviewerInstructions =
   "You are a security reviewer. You may inspect files, inside or outside the workspace, only by reading and searching them. Never modify files, access the network, use MCP tools, or delegate work.";
 
 /**
- * The agent reviewer on Codex through the Codex SDK. Codex inspects files
+ * The review prompt and its check. An over-long prompt would be compacted or
+ * cut, and the reviewer would judge a summary, so it is refused here instead.
+ */
+export function reviewPrompt(input: {
+  request: ReviewRequest;
+  configuration: PluginConfiguration;
+}): { text: string; check: string } {
+  const check = reviewCheck();
+  const text = reviewerPrompt({
+    request: input.request,
+    instructions: input.configuration.reviewer.instructions,
+    check,
+  });
+  const { maxInputBytes } = input.configuration.reviewer;
+  const bytes = Buffer.byteLength(text, "utf8");
+  if (bytes > maxInputBytes) {
+    throw new OversizeError(
+      `Operation too large for the reviewer (${bytes.toLocaleString("en-US")} bytes, limit ${maxInputBytes.toLocaleString("en-US")}).`,
+    );
+  }
+  return { text, check };
+}
+
+/**
+ * The reviewer on Codex through the Codex SDK. Codex inspects files
  * through shell commands, so the session runs in the read-only sandbox
  * without network access, loads AGENTS.md instructions as Codex does, ignores
  * the project's `.codex/config.toml` and the user's MCP servers, plugins, hooks, memories
@@ -60,8 +84,6 @@ export class CodexReviewer implements Reviewer {
   readonly #model: string | undefined;
   readonly #sdkPath: string | undefined;
   readonly #loadCodex: (input: { sdkPath?: string }) => Promise<CreateCodex>;
-  readonly #recordUsage: UsageRecorder | undefined;
-  readonly #project: string;
   readonly #findCodexBinary: () => Promise<string>;
   readonly #runCodexCli: RunCodexCli;
   #codex: Promise<CreateCodex> | undefined;
@@ -72,50 +94,18 @@ export class CodexReviewer implements Reviewer {
     loadCodex?: (input: { sdkPath?: string }) => Promise<CreateCodex>;
     findCodexBinary?: () => Promise<string>;
     runCodexCli?: RunCodexCli;
-    recordUsage?: UsageRecorder;
-    project?: string;
   }) {
-    const agent = input.configuration.reviewer.agent;
-    if (agent.runtime !== "codex-sdk") {
-      throw new Error("The Codex SDK runtime is not configured.");
-    }
     this.#configuration = input.configuration;
     this.#directory = input.directory;
-    this.#model = agent.model;
-    this.#sdkPath = agent.sdkPath;
+    this.#model = input.configuration.reviewer.model;
+    this.#sdkPath = input.configuration.reviewer.sdkPath;
     this.#loadCodex = input.loadCodex ?? loadCodex;
     this.#findCodexBinary = input.findCodexBinary ?? findCodexOnPath;
     this.#runCodexCli = input.runCodexCli ?? runCodexCli;
-    this.#recordUsage = input.recordUsage;
-    this.#project = input.project ?? "";
   }
 
-  isReviewerSession(): boolean {
-    // Reviews run in Codex, never in an OpenCode session.
-    return false;
-  }
-
-  review(input: ReviewRequest): Promise<ReviewVerdict> {
-    const usage: Usage = { inputTokens: null, outputTokens: null };
-    return recordedReview({
-      recordUsage: this.#recordUsage,
-      review: () => this.#review({ request: input, usage }),
-      usage: () => ({
-        provider: "codex-sdk",
-        model: this.#model ?? "default",
-        project: this.#project,
-        ...usage,
-        // Codex reports no price, and a ChatGPT sign-in has none per call.
-        costUSD: null,
-      }),
-    });
-  }
-
-  async #review(input: { request: ReviewRequest; usage: Usage }): Promise<ReviewVerdict> {
-    const { text, check } = agentReviewPrompt({
-      request: input.request,
-      configuration: this.#configuration,
-    });
+  async review(request: ReviewRequest): Promise<ReviewVerdict> {
+    const { text, check } = reviewPrompt({ request, configuration: this.#configuration });
     const createCodex = await this.#createCodex();
     // The listing and the thread share one binary and one set of config
     // layers, so every server the thread would start is one the listing saw.
@@ -158,8 +148,6 @@ export class CodexReviewer implements Reviewer {
     );
     try {
       const turn = await thread.run(text, { signal: abortController.signal });
-      input.usage.inputTokens = turn.usage?.input_tokens ?? null;
-      input.usage.outputTokens = turn.usage?.output_tokens ?? null;
       return parseVerdict(turn.finalResponse, check);
     } catch (error) {
       if (abortController.signal.aborted) throw new Error("Reviewer timed out.", { cause: error });
@@ -226,7 +214,7 @@ function untrustedProjectsOverride(directory: string): string {
  * memories act on the user's Codex state. The user's own MCP servers are
  * disabled separately, by name (`mcpServerOverrides`).
  */
-export const userExtensionsOverrides: readonly string[] = [
+const userExtensionsOverrides: readonly string[] = [
   "features.plugins=false",
   "features.apps=false",
   "features.hooks=false",
@@ -240,7 +228,7 @@ export const userExtensionsOverrides: readonly string[] = [
  * per server. `-c` splits keys on `.` without honouring quotes, so a name that
  * is not a bare TOML key cannot be disabled and fails the review instead.
  */
-export function mcpServerOverrides(servers: readonly string[]): string[] {
+function mcpServerOverrides(servers: readonly string[]): string[] {
   return servers.map((name) => {
     if (!/^[A-Za-z0-9_-]+$/.test(name)) {
       throw new Error(`Cannot disable Codex MCP server ${JSON.stringify(name)} for the review.`);
@@ -297,17 +285,15 @@ async function runCodexCli(input: {
   return stdout;
 }
 
-type Usage = { inputTokens: number | null; outputTokens: number | null };
-
 /** Imports the SDK's `Codex` class; see `importSdk`. */
 export async function loadCodex(input: { sdkPath?: string }): Promise<CreateCodex> {
   const module = await importSdk({
     packageName: sdkPackage,
-    option: "reviewer.agent.codexSdk.path",
+    option: "reviewer.sdkPath",
     ...input,
     importInstalled: () => import("@openai/codex-sdk"),
     // The CJS build has no `import.meta`, so resolving throws there and the
-    // installed copy is refused; `reviewer.agent.codexSdk.path` still works.
+    // installed copy is refused; `reviewer.sdkPath` still works.
     resolveInstalled: () => import.meta.resolve("@openai/codex-sdk"),
     minimumVersion: minimumSdkVersion,
   });

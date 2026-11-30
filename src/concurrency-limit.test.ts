@@ -13,7 +13,6 @@ function gatedReviewer() {
     pending,
     started,
     peak: () => peak,
-    isReviewerSession: () => false,
     review: async (input: { sessionID: string }): Promise<ReviewVerdict> => {
       started.push(input.sessionID);
       running++;
@@ -25,7 +24,7 @@ function gatedReviewer() {
   };
 }
 
-const request = { source: "tool-call" as const, sessionID: "s", action: "read", resource: {} };
+const request = { sessionID: "s", action: "read", resource: {} };
 
 async function settle(): Promise<void> {
   await new Promise((resolve) => setImmediate(resolve));
@@ -53,7 +52,7 @@ describe("ConcurrencyLimitedReviewer", () => {
     expect(inner.started).toEqual(["s0", "s1", "s2", "s3", "s4"]);
   });
 
-  it("escalates a review that waited longer than waitMs for a slot", async () => {
+  it("rejects a review that waited longer than waitMs for a slot", async () => {
     const inner = gatedReviewer();
     const reviewer = new ConcurrencyLimitedReviewer({
       reviewer: inner,
@@ -61,10 +60,8 @@ describe("ConcurrencyLimitedReviewer", () => {
       waitMs: 5,
     });
     const first = reviewer.review(request);
-    await expect(reviewer.review(request)).resolves.toEqual({
-      verdict: "escalate",
-      reason: "All 1 review slots stayed busy; a human should review it.",
-    });
+    await expect(reviewer.review(request)).rejects.toThrow(/review slots stayed busy/);
+    expect(inner.started).toEqual(["s"]);
     inner.pending.shift()?.();
     await expect(first).resolves.toMatchObject({ verdict: "allow" });
     // The slot is free again for the next review.
@@ -78,7 +75,6 @@ describe("ConcurrencyLimitedReviewer", () => {
     let calls = 0;
     const reviewer = new ConcurrencyLimitedReviewer({
       reviewer: {
-        isReviewerSession: () => false,
         review: async () => {
           calls++;
           if (calls === 1) throw new Error("boom");

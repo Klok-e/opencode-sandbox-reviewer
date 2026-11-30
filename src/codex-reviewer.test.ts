@@ -9,31 +9,22 @@ import {
   type CreateCodex,
   loadCodex,
   parseMcpServerList,
+  reviewPrompt,
   type RunCodexCli,
 } from "./codex-reviewer.js";
 import { parsePluginConfiguration } from "./config.js";
 import { OversizeError, type ReviewRequest } from "./reviewer.js";
 import { testProjectDirectory as testDirectory } from "./test-directory.js";
-import type { UsageRecord } from "./usage.js";
 
 const request: ReviewRequest = {
-  source: "permission-request",
   sessionID: "main-session",
   action: "bash",
   resource: { command: "pnpm test" },
   userIntent: "run the tests",
 };
 
-function configuration(agent: Record<string, unknown> = {}, timeoutMs?: number) {
-  return parsePluginConfiguration({
-    options: {
-      reviewer: {
-        agent: { runtime: "codex-sdk", ...agent },
-        ...(timeoutMs === undefined ? {} : { timeoutMs }),
-      },
-    },
-    env: {},
-  });
+function configuration(reviewer: Record<string, unknown> = {}) {
+  return parsePluginConfiguration({ options: { reviewer } });
 }
 
 const codexBinary = "/opt/codex/bin/codex";
@@ -73,13 +64,6 @@ function fakeCodex(
             const check = /Review check: "([\da-f-]+)"/.exec(text)?.[1];
             return {
               finalResponse: `{"verdict":"${input.verdict ?? "allow"}","reason":"tests only","check":"${check}"}`,
-              usage: {
-                input_tokens: 900,
-                cached_input_tokens: 0,
-                cache_write_input_tokens: 0,
-                output_tokens: 60,
-                reasoning_output_tokens: 20,
-              },
             };
           },
         };
@@ -92,7 +76,6 @@ function fakeCodex(
 describe("CodexReviewer", () => {
   it("reviews in a read-only Codex thread that never asks for approval", async () => {
     const codex = fakeCodex();
-    const records: UsageRecord[] = [];
     // A real, symlink-free directory, so the expected overrides do not depend
     // on what exists on the machine running the test.
     const project = testDirectory();
@@ -111,8 +94,6 @@ describe("CodexReviewer", () => {
       loadCodex: async () => codex,
       findCodexBinary,
       runCodexCli: cli,
-      recordUsage: (record) => records.push(record),
-      project: "project-id",
     });
 
     await expect(reviewer.review(request)).resolves.toEqual({
@@ -144,7 +125,9 @@ describe("CodexReviewer", () => {
     expect(codex.codex).toEqual([
       {
         codexPathOverride: codexBinary,
-        config: expect.not.objectContaining({ project_doc_max_bytes: expect.anything() }),
+        config: {
+          developer_instructions: expect.stringContaining("Never modify files"),
+        },
         configOverrides: [
           untrusted,
           ...extensions,
@@ -167,18 +150,6 @@ describe("CodexReviewer", () => {
     // No approval request may lift the read-only sandbox.
     expect(codex.codex[0]?.config).not.toHaveProperty("approvals_reviewer");
     expect(codex.runs[0]?.input).toContain('"command":"pnpm test"');
-    expect(reviewer.isReviewerSession()).toBe(false);
-    expect(records).toEqual([
-      expect.objectContaining({
-        provider: "codex-sdk",
-        model: "gpt-5.6-codex",
-        project: "project-id",
-        inputTokens: 900,
-        outputTokens: 60,
-        verdict: "allow",
-        costUSD: null,
-      }),
-    ]);
   });
 
   it("quotes every untrusted directory, dots included, and covers the resolved path", async () => {
@@ -228,7 +199,6 @@ describe("CodexReviewer", () => {
   });
 
   it("fails a turn that Codex failed", async () => {
-    const records: UsageRecord[] = [];
     const reviewer = new CodexReviewer({
       configuration: configuration(),
       directory: "/work/project",
@@ -236,17 +206,15 @@ describe("CodexReviewer", () => {
       runCodexCli: noMcpServers,
       loadCodex: async () =>
         fakeCodex({ run: async () => Promise.reject(new Error("turn failed")) }),
-      recordUsage: (record) => records.push(record),
     });
 
     await expect(reviewer.review(request)).rejects.toThrow("turn failed");
-    expect(records).toEqual([expect.objectContaining({ verdict: "error", model: "default" })]);
   });
 
   it("aborts the turn when the review times out", async () => {
     let signal: AbortSignal | undefined;
     const reviewer = new CodexReviewer({
-      configuration: configuration({}, 20),
+      configuration: configuration({ timeoutMs: 20 }),
       directory: "/work/project",
       findCodexBinary,
       runCodexCli: noMcpServers,
@@ -265,7 +233,7 @@ describe("CodexReviewer", () => {
     expect(signal?.aborted).toBe(true);
   });
 
-  it("escalates an operation too large for the agent reviewer unsent", async () => {
+  it("rejects an oversized operation before a Codex turn starts", async () => {
     const codex = fakeCodex();
     const reviewer = new CodexReviewer({
       configuration: configuration({ maxInputBytes: 1_000 }),
@@ -285,7 +253,7 @@ describe("CodexReviewer", () => {
     const codex = fakeCodex();
     const loads: { sdkPath?: string }[] = [];
     const reviewer = new CodexReviewer({
-      configuration: configuration({ codexSdk: { path: "/opt/codex-sdk" } }),
+      configuration: configuration({ sdkPath: "/opt/codex-sdk" }),
       directory: "/work/project",
       findCodexBinary,
       runCodexCli: noMcpServers,
@@ -345,15 +313,33 @@ describe("CodexReviewer", () => {
     expect(cli.runs).toHaveLength(0);
     expect(codex.runs).toHaveLength(0);
   });
+});
 
-  it("refuses a configuration for another runtime", () => {
-    expect(
-      () =>
-        new CodexReviewer({
-          configuration: parsePluginConfiguration({ options: {}, env: {} }),
-          directory: "/work/project",
-        }),
-    ).toThrow("The Codex SDK runtime is not configured.");
+describe("reviewPrompt", () => {
+  it("includes the configured instructions and the returned check", () => {
+    const { text, check } = reviewPrompt({
+      request,
+      configuration: configuration({ instructions: "Allow local tests." }),
+    });
+    expect(text).toContain(`Review check: "${check}"`);
+    expect(text).toContain("Allow local tests.");
+    expect(text).toContain('"command":"pnpm test"');
+  });
+
+  it("charges the entire prompt against the UTF-8 byte limit", () => {
+    const input = { ...request, resource: { command: "é".repeat(1_000) } };
+    const { text } = reviewPrompt({ request: input, configuration: configuration() });
+    const maxInputBytes = Buffer.byteLength(text, "utf8");
+    expect(maxInputBytes).toBeGreaterThan(text.length);
+    expect(() =>
+      reviewPrompt({ request: input, configuration: configuration({ maxInputBytes }) }),
+    ).not.toThrow();
+    expect(() =>
+      reviewPrompt({
+        request: input,
+        configuration: configuration({ maxInputBytes: maxInputBytes - 1 }),
+      }),
+    ).toThrow(OversizeError);
   });
 });
 
@@ -392,7 +378,7 @@ describe("loadCodex", () => {
       );
       writeFileSync(join(root, "index.js"), "export class Codex {}\n");
       await expect(loadCodex({ sdkPath: root })).rejects.toThrow(
-        "@openai/codex-sdk 0.162.9 from reviewer.agent.codexSdk.path is older than the required 0.163.0.",
+        "@openai/codex-sdk 0.162.9 from reviewer.sdkPath is older than the required 0.163.0.",
       );
       writeFileSync(
         join(root, "package.json"),
@@ -412,6 +398,6 @@ describe("loadCodex", () => {
   it("names the option in the error for a wrong directory", async () => {
     await expect(
       loadCodex({ sdkPath: join(process.cwd(), "node_modules", "zod") }),
-    ).rejects.toThrow("Could not load @openai/codex-sdk from reviewer.agent.codexSdk.path.");
+    ).rejects.toThrow("Could not load @openai/codex-sdk from reviewer.sdkPath.");
   });
 });

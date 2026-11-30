@@ -1,22 +1,24 @@
 {
-  "name": "opencode-auto-approval-plugin",
-  "version": "0.13.3",
-  "description": "opencode plugin that auto-approves tool permission requests based on configurable rules",
+  "name": "opencode-sandbox-reviewer",
+  "version": "0.1.0",
+  "description": "OpenCode plugin that runs agent shell commands in an OS sandbox and has a Codex reviewer judge everything else",
   "keywords": [
     "opencode",
     "opencode-plugin",
     "plugin",
+    "sandbox",
     "permission",
     "auto-approval",
+    "codex",
     "typescript"
   ],
-  "homepage": "https://github.com/dyoshikawa/opencode-auto-approval-plugin#readme",
+  "homepage": "https://github.com/Klok-e/opencode-sandbox-reviewer#readme",
   "bugs": {
-    "url": "https://github.com/dyoshikawa/opencode-auto-approval-plugin/issues"
+    "url": "https://github.com/Klok-e/opencode-sandbox-reviewer/issues"
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/dyoshikawa/opencode-auto-approval-plugin.git"
+    "url": "https://github.com/Klok-e/opencode-sandbox-reviewer.git"
   },
   "license": "MIT",
   "author": "dyoshikawa",
@@ -36,9 +38,6 @@
   "main": "dist/index.cjs",
   "module": "dist/index.js",
   "types": "dist/index.d.ts",
-  "bin": {
-    "opencode-auto-approval-plugin": "dist/bin.js"
-  },
   "files": [
     "dist"
   ],
@@ -66,10 +65,10 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@anthropic-ai/sandbox-runtime": "0.0.83",
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "@anthropic-ai/claude-agent-sdk": "0.3.325",
     "@openai/codex-sdk": "0.169.0",
     "@opencode/plugin": "2.3.0",
     "@secretlint/secretlint-rule-preset-recommend": "13.1.0",
@@ -87,14 +86,10 @@
     "vitest": "5.1.0"
   },
   "peerDependencies": {
-    "@anthropic-ai/claude-agent-sdk": ">=0.3.0 <1",
     "@openai/codex-sdk": ">=0.163.0 <1",
     "@opencode/plugin": ">=2.0.0 <3"
   },
   "peerDependenciesMeta": {
-    "@anthropic-ai/claude-agent-sdk": {
-      "optional": true
-    },
     "@openai/codex-sdk": {
       "optional": true
     },
@@ -103,7 +98,7 @@
     }
   },
   "engines": {
-    "node": ">=22.0.0",
+    "node": ">=22.12.0",
     "pnpm": ">=10"
   },
   "publishConfig": {

@@ -1,0 +1,377 @@
+import { resolve } from "node:path";
+
+import type { Plugin } from "@opencode/plugin";
+
+import { parsePluginConfiguration } from "./config.js";
+import {
+  conversationFromMessages,
+  readConversation,
+  toolCallsFromMessages,
+} from "./conversation.js";
+import type { LivePrompt, ToolCallContext } from "./conversation.js";
+import { discardsWork, gitStatus, type RunGit } from "./git-status.js";
+import { missingTarget, targetedPaths } from "./path-guard.js";
+import { sanitizeReason } from "./reviewer.js";
+import type { SandboxDriver } from "./sandbox.js";
+import {
+  createIntentTracker,
+  createRootSessionResolver,
+  parentIdentifier,
+} from "./session-root.js";
+import type { PluginDependencies } from "./shared.js";
+import { isRecord, reviewAsk, withTimeout } from "./shared.js";
+
+const pluginID = "opencode-sandbox-reviewer";
+
+/** The permission action a request to run a command outside the sandbox asks for. */
+export const unsandboxedAction = "shell_unsandboxed";
+
+/**
+ * The reason as an inert quoted span. A reason is model output, so one
+ * backtick in it must not close the span and let the rest of the text read as
+ * instruction, and a newline must not break the single-line message.
+ */
+function quotedReason(input: string): string {
+  return `\`${sanitizeReason(input).replaceAll("`", "'")}\``;
+}
+
+/**
+ * The message a rejected ask carries to the requesting session, where it
+ * reads as the denied call's feedback instead of a guess at why it failed.
+ */
+function rejectedAskMessage(input: { action: string; reason: string }): string {
+  const message = `The reviewer rejected this "${input.action}" permission request: ${quotedReason(input.reason)}`;
+  return input.action === unsandboxedAction
+    ? `${message} The command can still run in the sandbox, without unsandboxed.`
+    : message;
+}
+
+/** The message a rejected ask carries when the review produced no verdict. */
+function failedReviewMessage(input: { action: string; error: unknown }): string {
+  const cause = input.error instanceof Error ? input.error.message : String(input.error);
+  return `The review was unavailable, so this "${input.action}" permission request was rejected: ${quotedReason(cause)}`;
+}
+
+/** The message the path guard denies with; no reviewer ran, and the target is gone. */
+function nonexistentPathMessage(input: { action: string; path: string }): string {
+  return `Denied the "${input.action}" operation for ${quotedReason(input.path)} without a review: the path does not exist. Check the path and retry with one that exists.`;
+}
+
+const unsandboxedDescription =
+  "Run the command outside the sandbox. Only for a command that is needed and failed because of the sandbox: a write outside the writable paths, a protected file, or a network request. The request is reviewed; a denial says why.";
+
+function sandboxDescription(input: { directory: string; allowedDomains: string[] }): string {
+  const hosts =
+    input.allowedDomains.length === 0
+      ? "Network access is blocked."
+      : `Network access is limited to ${input.allowedDomains.join(", ")}.`;
+  return [
+    `Commands run in a sandbox. They can read everything, but write only inside the workspace (${input.directory}), the directory in TMPDIR and the package caches (~/.cargo, ~/.rustup, ~/.cache, ~/.npm, pnpm and uv).`,
+    "Some files stay read-only even there: opencode.json(c), .opencode/, AGENTS.md, .envrc and .git/hooks and .git/config.",
+    hosts,
+    'When a needed command fails because of the sandbox ("Read-only file system" or "Permission denied" on such a path, or a network error), run it again with unsandboxed: true.',
+  ].join(" ");
+}
+
+/**
+ * The shell tool's input schema with an `unsandboxed` flag. The schema is the
+ * host's own Effect struct; the flag reuses its `background` field, an
+ * optional boolean, so the plugin needs no Effect of its own.
+ */
+/** Effect schemas are callable, so they are functions as well as objects. */
+function objectLike(value: unknown): value is Record<string, unknown> {
+  return isRecord(value) || typeof value === "function";
+}
+
+function withUnsandboxedField(input: unknown): unknown {
+  const fields = objectLike(input) ? input.fields : undefined;
+  const background = objectLike(fields) ? fields.background : undefined;
+  if (
+    !objectLike(input) ||
+    typeof input.mapFields !== "function" ||
+    !objectLike(background) ||
+    typeof background.annotate !== "function"
+  ) {
+    throw new Error(
+      "opencode-sandbox-reviewer: the shell tool's input schema is not the one it knows, so it cannot add the unsandboxed parameter.",
+    );
+  }
+  return input.mapFields((current: Record<string, unknown>) => ({
+    ...current,
+    unsandboxed: (background.annotate as (annotations: object) => unknown).call(background, {
+      description: unsandboxedDescription,
+    }),
+  }));
+}
+
+/**
+ * One agent shell call, from `execute.before` until `execute.after`.
+ * - `waiting`: to run in the sandbox, not started yet.
+ * - `reviewing`: asked to leave the sandbox, review pending; never matched to a command.
+ * - `approved`: a review let it leave the sandbox, not started yet.
+ * - `sandboxed` / `unsandboxed`: started, in the sandbox or outside it.
+ */
+type ShellCall = {
+  command: string;
+  /** The absolute directory the command runs in. */
+  cwd: string;
+  state: "waiting" | "reviewing" | "approved" | "sandboxed" | "unsandboxed";
+  callEnded?: () => void;
+  expiresAt: number;
+};
+
+/** One invocation, never a session-wide or agent-wide one. */
+function callKey(input: { sessionID: string; messageID: string; id: string }): string {
+  return JSON.stringify([input.sessionID, input.messageID, input.id]);
+}
+
+/** A call whose `execute.after` never came is forgotten after this long. */
+const callLifetimeMs = 6 * 60 * 60 * 1_000;
+
+type Ask = {
+  readonly action: string;
+  readonly sessionID: string;
+  readonly resources: ReadonlyArray<string>;
+  readonly metadata?: Record<string, unknown>;
+  readonly source?: { readonly type: string; readonly messageID: string; readonly id: string };
+};
+
+export function createPlugin(
+  dependencies: PluginDependencies & { sandbox: SandboxDriver; runGit?: RunGit },
+): Plugin.Plugin {
+  return {
+    id: pluginID,
+    setup: async (context) => {
+      const configuration = parsePluginConfiguration({ options: context.options });
+      const directory = context.location.directory;
+      const { sandbox } = dependencies;
+      // Refusing to load leaves the user's own permission rules in charge.
+      await sandbox.start({ configuration: configuration.sandbox });
+      const reviewer = dependencies.createReviewer({ configuration, directory });
+
+      const intents = new Map<string, LivePrompt>();
+      const conversation = (sessionID: string) =>
+        readConversation({
+          latest: () => intents.get(sessionID),
+          load: async (live) =>
+            conversationFromMessages({
+              messages: await context.session.context({ sessionID }),
+              sessionID,
+              includeAssistant: configuration.conversation.includeAssistant,
+              ...(live === undefined ? {} : { live }),
+            }),
+        });
+      // Subagent (child) sessions are prompted by the parent agent, not by the
+      // person, so the person's intent is read from the root session.
+      const tracker = createIntentTracker({
+        rootSession: createRootSessionResolver(async (sessionID) =>
+          parentIdentifier(await context.session.get({ sessionID })),
+        ),
+        conversation,
+      });
+      /** What the requesting session itself did, from its own history. */
+      const toolCalls = async (sessionID: string): Promise<ToolCallContext> => {
+        try {
+          const live = intents.get(sessionID);
+          return await withTimeout({
+            promise: context.session.context({ sessionID }).then((messages) =>
+              toolCallsFromMessages({
+                messages,
+                sessionID,
+                ...(live === undefined ? {} : { live }),
+              }),
+            ),
+            ms: 1_000,
+            message: "Session history timed out.",
+          });
+        } catch {
+          return { calls: [], incomplete: true };
+        }
+      };
+
+      await context.session.hook("prompt", (event) => {
+        if (event.metadata?.synthetic || event.metadata?.ignored) return;
+        intents.set(event.sessionID, { id: event.messageID, text: event.prompt.text });
+        tracker.prompted(event.sessionID);
+      });
+
+      await context.tool.transform((editor) => {
+        editor.update("shell", (tool) => {
+          tool.input = withUnsandboxedField(tool.input) as typeof tool.input;
+          tool.description = `${tool.description} ${sandboxDescription({
+            directory,
+            allowedDomains: configuration.sandbox.allowedDomains,
+          })}`;
+        });
+      });
+
+      const calls = new Map<string, ShellCall>();
+      const callOf = (ask: Ask): ShellCall | undefined =>
+        ask.source?.type === "tool"
+          ? calls.get(
+              callKey({
+                sessionID: ask.sessionID,
+                messageID: ask.source.messageID,
+                id: ask.source.id,
+              }),
+            )
+          : undefined;
+
+      /** The review of one ask, settled to an effect and the message the requester reads. */
+      const settleAsk = async (
+        ask: Ask,
+      ): Promise<{ effect: "allow" | "deny"; message: string }> => {
+        const workdir = callOf(ask)?.cwd;
+        const resource = {
+          resources: ask.resources,
+          metadata: ask.metadata,
+          // Relative paths in the commands resolve against this, not the project root.
+          ...(workdir === undefined ? {} : { workdir }),
+          ...(ask.action.startsWith("shell") && discardsWork(ask.resources)
+            ? {
+                gitStatus: await gitStatus({
+                  cwd: workdir ?? directory,
+                  ...(dependencies.runGit === undefined ? {} : { run: dependencies.runGit }),
+                }),
+              }
+            : {}),
+        };
+        const { result: outcome } = await tracker.review(ask.sessionID, async (intent) =>
+          reviewAsk({
+            reviewer,
+            request: {
+              sessionID: ask.sessionID,
+              action: ask.action,
+              resource,
+              ...(await intent.context()),
+              toolCalls: await toolCalls(ask.sessionID),
+            },
+          }),
+        );
+        if (outcome.kind === "allow") return { effect: "allow", message: outcome.verdict.reason };
+        return {
+          effect: "deny",
+          message:
+            outcome.kind === "failed"
+              ? failedReviewMessage({ action: ask.action, error: outcome.error })
+              : rejectedAskMessage({ action: ask.action, reason: outcome.verdict.reason }),
+        };
+      };
+
+      const guardsMissingPath = configuration.nonexistentPath === "deny";
+
+      await context.permission.hook("evaluate", async (event) => {
+        // A request to leave the sandbox is always reviewed unless a rule denies it.
+        if (event.action === unsandboxedAction) {
+          if (event.effect === "deny") return;
+          Object.assign(event, await settleAsk(event));
+          return;
+        }
+        const state = callOf(event)?.state;
+        if (state === "sandboxed" || state === "unsandboxed") {
+          // Every ask of a sandboxed command, and of a command a review let
+          // out of the sandbox, is settled already.
+          if (event.effect !== "ask") return;
+          event.effect = "allow";
+          event.message =
+            state === "sandboxed"
+              ? "Runs in the sandbox."
+              : "A review allowed this command to run outside the sandbox.";
+          return;
+        }
+        // An agent's shell command that did not start in the sandbox runs
+        // outside it, so it is reviewed even when a rule allows it.
+        const unsandboxedShell =
+          event.action === "shell" && event.source?.type === "tool" && event.effect === "allow";
+        if (event.effect !== "ask" && !unsandboxedShell) return;
+
+        // A read, external-directory, grep or glob ask whose every target is
+        // missing can only end in a tool error, so it is denied before any
+        // review and the requester reads which path is gone.
+        if (guardsMissingPath) {
+          const missing = await missingTarget({ directory, candidates: targetedPaths(event) });
+          if (missing !== undefined) {
+            event.effect = "deny";
+            event.message = nonexistentPathMessage({ action: event.action, path: missing });
+            return;
+          }
+        }
+
+        Object.assign(event, await settleAsk(event));
+      });
+
+      await context.tool.hook("execute.before", async (event) => {
+        const now = Date.now();
+        for (const [key, call] of calls) {
+          if (now >= call.expiresAt) calls.delete(key);
+        }
+        if (event.tool !== "shell" || !isRecord(event.input)) return;
+        const { command, workdir, unsandboxed } = event.input;
+        if (typeof command !== "string") return;
+        const key = callKey(event);
+        const call: ShellCall = {
+          command,
+          cwd: resolve(directory, typeof workdir === "string" ? workdir : ""),
+          state: unsandboxed === true ? "reviewing" : "waiting",
+          expiresAt: now + callLifetimeMs,
+        };
+        calls.set(key, call);
+        if (call.state === "waiting") return;
+        try {
+          // Raised by the plugin so OpenCode's own rules apply first: a deny
+          // rule refuses it unreviewed. A rejection fails the call with its reason.
+          await context.permission.assert({
+            sessionID: event.sessionID,
+            agent: event.agent,
+            action: unsandboxedAction,
+            resources: [command],
+            metadata: { command, workdir: call.cwd },
+            source: { type: "tool", messageID: event.messageID, id: event.id },
+          });
+        } catch (error) {
+          calls.delete(key);
+          throw error;
+        }
+        call.state = "approved";
+      });
+
+      // The command a shell call starts. The event names neither the session nor
+      // the call, so it is matched by command and directory. A command that a
+      // call waiting for the sandbox matches is sandboxed, even when an approved
+      // call matches too: of two identical commands, at most the approved one
+      // runs outside. A command no call matches (one the user runs) is left as
+      // it is; an agent's ask for it is reviewed as running outside the sandbox.
+      await context.shell.hook("create.before", async (event) => {
+        const cwd = resolve(directory, event.cwd);
+        const matching = [...calls.values()].filter(
+          (candidate) => candidate.command === event.command && candidate.cwd === cwd,
+        );
+        const call = matching.find((candidate) => candidate.state === "waiting");
+        if (call === undefined) {
+          const approved = matching.find((candidate) => candidate.state === "approved");
+          if (approved !== undefined) approved.state = "unsandboxed";
+          return;
+        }
+        // Claimed before the wrap is awaited, so an identical command started
+        // meanwhile cannot be matched to this call too. A failed wrap fails
+        // the command, which then never runs.
+        call.state = "sandboxed";
+        const wrapped = await sandbox.wrap({
+          command: event.command,
+          cwd,
+          shell: event.shell,
+          directory,
+          configuration: configuration.sandbox,
+        });
+        event.shell = wrapped.shell;
+        call.callEnded = wrapped.callEnded;
+      });
+
+      await context.tool.hook("execute.after", (event) => {
+        const key = callKey(event);
+        calls.get(key)?.callEnded?.();
+        calls.delete(key);
+      });
+    },
+  };
+}

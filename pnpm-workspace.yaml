@@ -7,6 +7,13 @@ allowBuilds:
   protobufjs: false
   tldjs: false
 ignoreScripts: false
+# OpenCode's plugin loader resolves a dependency's imports from the symlinked
+# path under node_modules/, not from pnpm's store, so the sandbox runtime's own
+# dependencies must sit at the root when OpenCode loads this checkout directly.
+publicHoistPattern:
+  - "@pondwader/socks5-server"
+  - commander
+  - node-forge
 # Refuse dependency versions published less than a day ago, so a compromised
 # release has time to be pulled before it lands in a lockfile.
 minimumReleaseAge: 1440 # 1 day

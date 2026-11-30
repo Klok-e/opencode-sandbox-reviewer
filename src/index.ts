@@ -1,117 +1,56 @@
-import { AgentReviewer } from "./agent-reviewer.js";
 import { AuditingReviewer, createAuditLogger } from "./audit.js";
-import { ChatReviewer } from "./chat-reviewer.js";
-import { ClaudeAgentReviewer } from "./claude-agent-reviewer.js";
 import { CodexReviewer } from "./codex-reviewer.js";
 import { ConcurrencyLimitedReviewer } from "./concurrency-limit.js";
-import { reviewerApiKeys } from "./config.js";
-import { DecisionReviewer } from "./decision-reviewer.js";
-import { EscalationRulesReviewer } from "./escalation-rules.js";
-import { OversizeFallbackReviewer } from "./fallback-reviewer.js";
+import { createPlugin } from "./plugin.js";
 import { RedactingReviewer } from "./redaction.js";
 import { RetryingReviewer } from "./retrying-reviewer.js";
 import type { Reviewer } from "./reviewer.js";
+import { createSandboxDriver } from "./sandbox.js";
 import type { PluginDependencies } from "./shared.js";
-import { fileUsageRecorder, projectID, usageLogPath } from "./usage.js";
-import { createV2Plugin } from "./v2.js";
-
-const defaultDependencies: PluginDependencies = {
-  createReviewer: (input) => {
-    const attempts = input.configuration.reviewer.maxReviewAttempts;
-    const backend = boundedReviewer({
-      reviewer:
-        attempts > 1
-          ? new RetryingReviewer({ reviewer: backendReviewer(input), maxAttempts: attempts })
-          : backendReviewer(input),
-      input,
-    });
-    const rules = input.configuration.escalate;
-    // Inside the audit log, so a rule's escalation is recorded like a verdict;
-    // outside redaction, so rules match the operation as it would run.
-    const reviewer =
-      rules.length === 0 ? backend : new EscalationRulesReviewer({ reviewer: backend, rules });
-    const audit = input.configuration.auditLog;
-    if (!audit.enabled || !audit.path) return reviewer;
-    return new AuditingReviewer({
-      reviewer,
-      configuration: input.configuration,
-      logger: createAuditLogger({ path: audit.path }),
-    });
-  },
-};
 
 /**
- * What every backend gets in front of it: a cap on reviews in flight and, by
- * default, credentials replaced before the operation leaves the plugin.
+ * Codex behind, from the inside out: retries, credential redaction, a cap on
+ * reviews in flight, and the audit log.
  */
-function boundedReviewer(input: {
-  reviewer: Reviewer;
-  input: Parameters<PluginDependencies["createReviewer"]>[0];
-}): Reviewer {
-  const { reviewer } = input.input.configuration;
-  const redacted = reviewer.redact.enabled
+const createReviewer: PluginDependencies["createReviewer"] = (input) => {
+  const { reviewer: options, auditLog } = input.configuration;
+  const codex = new CodexReviewer(input);
+  const retried: Reviewer =
+    options.maxReviewAttempts > 1
+      ? new RetryingReviewer({ reviewer: codex, maxAttempts: options.maxReviewAttempts })
+      : codex;
+  const redacted = options.redact.enabled
     ? new RedactingReviewer({
-        reviewer: input.reviewer,
-        apiKeys: reviewerApiKeys(input.input.configuration),
-        patterns: reviewer.redact.patterns.map((source) => new RegExp(source, "g")),
+        reviewer: retried,
+        patterns: options.redact.patterns.map((source) => new RegExp(source, "g")),
       })
-    : input.reviewer;
-  return new ConcurrencyLimitedReviewer({
+    : retried;
+  const limited = new ConcurrencyLimitedReviewer({
     reviewer: redacted,
-    maxConcurrent: reviewer.maxConcurrentReviews,
-    waitMs: reviewer.timeoutMs,
+    maxConcurrent: options.maxConcurrentReviews,
+    waitMs: options.timeoutMs,
   });
-}
-
-function backendReviewer(input: Parameters<PluginDependencies["createReviewer"]>[0]): Reviewer {
-  const { reviewer } = input.configuration;
-  // Reviews in an OpenCode session already count in `opencode stats`; the
-  // HTTP backends and the SDK runtimes are logged for this package's `stats`.
-  const usage = reviewer.recordUsage
-    ? {
-        recordUsage: fileUsageRecorder({ path: usageLogPath() }),
-        project: projectID({ directory: input.directory }),
-      }
-    : {};
-  const agent = (): Reviewer => {
-    const sdk = { configuration: input.configuration, directory: input.directory, ...usage };
-    switch (reviewer.agent.runtime) {
-      case "opencode":
-        return new AgentReviewer(input);
-      case "claude-agent-sdk":
-        return new ClaudeAgentReviewer(sdk);
-      case "codex-sdk":
-        return new CodexReviewer(sdk);
-    }
-  };
-  const chat = () => new ChatReviewer({ configuration: input.configuration, ...usage });
-  switch (reviewer.backend) {
-    case "agent":
-      return new OversizeFallbackReviewer({ primary: agent() });
-    case "chat":
-      return new OversizeFallbackReviewer({ primary: chat() });
-    case "decision": {
-      const onOversize = reviewer.decision?.onOversize ?? "escalate";
-      return new OversizeFallbackReviewer({
-        primary: new DecisionReviewer({ configuration: input.configuration, ...usage }),
-        ...(onOversize === "agent" ? { fallback: agent() } : {}),
-        ...(onOversize === "chat" ? { fallback: chat() } : {}),
-      });
-    }
-  }
-}
+  if (!auditLog.enabled || auditLog.path === undefined) return limited;
+  return new AuditingReviewer({
+    reviewer: limited,
+    configuration: input.configuration,
+    logger: createAuditLogger({ path: auditLog.path }),
+  });
+};
 
 /**
  * The OpenCode `id` + `setup` plugin definition. `Plugin.define()` from
  * `@opencode/plugin` is an identity function, so the definition is spelled out
- * here to keep the package free of runtime imports.
+ * here to keep the package free of that runtime import.
  */
-export function createAutoApprovalPlugin(
-  input: {
-    dependencies?: Partial<PluginDependencies>;
-  } = {},
+export function createSandboxReviewerPlugin(
+  input: { dependencies?: Partial<Parameters<typeof createPlugin>[0]> } = {},
 ) {
-  return createV2Plugin({ ...defaultDependencies, ...input.dependencies });
+  return createPlugin({
+    createReviewer,
+    sandbox: createSandboxDriver(),
+    ...input.dependencies,
+  });
 }
 
-export default createAutoApprovalPlugin();
+export default createSandboxReviewerPlugin();

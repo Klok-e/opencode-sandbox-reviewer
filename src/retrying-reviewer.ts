@@ -2,15 +2,13 @@ import type { Reviewer, ReviewRequest, ReviewVerdict } from "./reviewer.js";
 import { OversizeError } from "./reviewer.js";
 
 /**
- * Runs a failed review again, up to `maxAttempts` times in total. Every
- * backend starts a fresh session (or request) per review, so a retry is never
- * a nudge of a session that already failed: an aborted, timed-out or
- * unreadable reply is retried from scratch instead of settling the ask on a
- * transient failure.
+ * Runs a failed review again, up to `maxAttempts` times in total. Every review
+ * starts a fresh Codex thread, so a retry is never a nudge of one that already
+ * failed: an aborted, timed-out or unreadable reply is retried from scratch
+ * instead of settling the ask on a transient failure.
  *
- * An `OversizeError` is not retried: the operation is too large for the
- * backend whatever the attempt, and the fallback (where one is configured) has
- * already run by then.
+ * An `OversizeError` is not retried: the operation is too large whatever the
+ * attempt.
  */
 export class RetryingReviewer implements Reviewer {
   readonly #reviewer: Reviewer;
@@ -19,10 +17,6 @@ export class RetryingReviewer implements Reviewer {
   constructor(input: { reviewer: Reviewer; maxAttempts: number }) {
     this.#reviewer = input.reviewer;
     this.#maxAttempts = input.maxAttempts;
-  }
-
-  isReviewerSession(input: { sessionID: string }): boolean {
-    return this.#reviewer.isReviewerSession(input);
   }
 
   async review(input: ReviewRequest): Promise<ReviewVerdict> {

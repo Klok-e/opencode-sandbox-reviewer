@@ -13,12 +13,11 @@ function recordingReviewer() {
       requests.push(request);
       return { verdict: "allow" as const, reason: "ok" };
     }),
-    isReviewerSession: vi.fn(() => true),
   };
 }
 
 function redact(text: string): string {
-  return redactForReview({ text, apiKeys: [], patterns: [] });
+  return redactForReview({ text, patterns: [] });
 }
 
 describe("redactForReview", () => {
@@ -110,12 +109,6 @@ describe("redactForReview", () => {
     expect(redacted).toContain("[REDACTED_TOKEN]");
   });
 
-  it("ignores API keys shorter than 8 characters", () => {
-    expect(redactForReview({ text: "echo abc12", apiKeys: ["abc12"], patterns: [] })).toBe(
-      "echo abc12",
-    );
-  });
-
   it("runs in linear time on adversarial input", () => {
     const started = performance.now();
     redact(`Authorization${" ".repeat(200_000)},`);
@@ -130,28 +123,56 @@ describe("redactForReview", () => {
     expect(performance.now() - started).toBeLessThan(2_000);
   });
 
-  it("replaces configured API keys and only token-shaped matches of custom patterns", () => {
+  it("replaces only token-shaped matches of custom patterns", () => {
     expect(
       redactForReview({
-        text: "use key-123456 for acct 4242-4242-4242-4242; curl x",
-        apiKeys: ["key-123456"],
+        text: "use acct 4242-4242-4242-4242; curl x",
         patterns: [/\d{4}-\d{4}-\d{4}-\d{4}/g, /; curl x/g],
       }),
-    ).toBe("use [REDACTED_KEY] for acct [REDACTED]; curl x");
+    ).toBe("use acct [REDACTED]; curl x");
   });
 });
 
 describe("RedactingReviewer", () => {
+  it("redacts secret-shaped values under credential keys without hiding paths", async () => {
+    const inner = recordingReviewer();
+    const reviewer = new RedactingReviewer({ reviewer: inner, patterns: [] });
+    const value = "opaqueDummyValue1234567890";
+    const input = {
+      apiKey: value,
+      client_secret: value,
+      "api-key": value,
+      nested: { TOKEN: value, password: "./config/password.txt", displayName: value },
+    };
+    const resource = structuredClone(input);
+    await reviewer.review({
+      sessionID: "s",
+      action: "write",
+      resource,
+      toolCalls: { calls: [{ tool: "write", status: "completed", input }], incomplete: false },
+    });
+    const redacted = {
+      apiKey: "[REDACTED]",
+      client_secret: "[REDACTED]",
+      "api-key": "[REDACTED]",
+      nested: { TOKEN: "[REDACTED]", password: "./config/password.txt", displayName: value },
+    };
+    expect(inner.requests[0]?.resource).toEqual(redacted);
+    expect(inner.requests[0]?.toolCalls?.calls[0]?.input).toEqual(redacted);
+    expect(resource).toEqual(input);
+    expect(input.apiKey).toBe(value);
+    expect(input.nested.TOKEN).toBe(value);
+  });
+
   it("reviews a redacted copy and leaves the live tool input untouched", async () => {
     const inner = recordingReviewer();
-    const reviewer = new RedactingReviewer({ reviewer: inner, apiKeys: [], patterns: [] });
+    const reviewer = new RedactingReviewer({ reviewer: inner, patterns: [] });
     const input = {
       command: "API_KEY=super-secret-value-123 ./deploy.sh",
       env: ["TOKEN=abcdefghijklmnop42"],
       count: 2,
     };
     await reviewer.review({
-      source: "tool-call",
       sessionID: "s",
       action: "bash",
       resource: input,
@@ -159,6 +180,10 @@ describe("RedactingReviewer", () => {
       conversation: {
         turns: [{ role: "user", text: "use ghp_" + "x".repeat(36) }],
         incomplete: false,
+      },
+      toolCalls: {
+        calls: [{ tool: "shell", status: "completed", input }],
+        incomplete: true,
       },
     });
 
@@ -171,8 +196,21 @@ describe("RedactingReviewer", () => {
       resource: { command: "API_KEY=[REDACTED] ./deploy.sh", env: ["TOKEN=[REDACTED]"], count: 2 },
       userIntent: "deploy with PASSWORD=[REDACTED]",
       conversation: { turns: [{ role: "user", text: "use [REDACTED_TOKEN]" }] },
+      toolCalls: {
+        calls: [
+          {
+            tool: "shell",
+            status: "completed",
+            input: {
+              command: "API_KEY=[REDACTED] ./deploy.sh",
+              env: ["TOKEN=[REDACTED]"],
+              count: 2,
+            },
+          },
+        ],
+        incomplete: true,
+      },
     });
-    expect(reviewer.isReviewerSession({ sessionID: "s" })).toBe(true);
   });
 
   it("redacts a credential typed into a question answer before it is JSON-encoded", async () => {
@@ -215,9 +253,8 @@ describe("RedactingReviewer", () => {
       includeAssistant: false,
     });
     const inner = recordingReviewer();
-    const reviewer = new RedactingReviewer({ reviewer: inner, apiKeys: [], patterns: [] });
+    const reviewer = new RedactingReviewer({ reviewer: inner, patterns: [] });
     await reviewer.review({
-      source: "tool-call",
       sessionID: "s",
       action: "bash",
       resource: { command: "./deploy.sh" },
@@ -241,13 +278,10 @@ describe("RedactingReviewer", () => {
           verdict: "deny" as const,
           reason: "the file holds API_KEY=readByTheReviewer123456",
         })),
-        isReviewerSession: vi.fn(() => false),
       },
-      apiKeys: [],
       patterns: [],
     });
     const verdict = await reviewer.review({
-      source: "tool-call",
       sessionID: "s",
       action: "read",
       resource: { path: ".env" },
@@ -265,13 +299,10 @@ describe("RedactingReviewer", () => {
       const reviewer = new RedactingReviewer({
         reviewer: {
           review: vi.fn(async () => ({ verdict: "deny" as const, reason })),
-          isReviewerSession: vi.fn(() => false),
         },
-        apiKeys: [],
         patterns: [],
       });
       const verdict = await reviewer.review({
-        source: "tool-call",
         sessionID: "s",
         action: "read",
         resource: { path: ".env" },
@@ -284,9 +315,9 @@ describe("RedactingReviewer", () => {
 
   it("passes values that are not plain data through unchanged", async () => {
     const inner = recordingReviewer();
-    const reviewer = new RedactingReviewer({ reviewer: inner, apiKeys: [], patterns: [] });
+    const reviewer = new RedactingReviewer({ reviewer: inner, patterns: [] });
     const when = new Date(0);
-    await reviewer.review({ source: "tool-call", sessionID: "s", action: "x", resource: { when } });
+    await reviewer.review({ sessionID: "s", action: "x", resource: { when } });
     expect(inner.requests[0]?.resource).toEqual({ when });
     expect((inner.requests[0]?.resource as { when: Date } | undefined)?.when).toBe(when);
   });

@@ -4,18 +4,14 @@ import type { Reviewer, ReviewRequest, ReviewVerdict } from "./reviewer.js";
 import { isRecord } from "./shared.js";
 
 /**
- * Replaces common credentials in a log line: the reviewer API keys in use,
- * private keys, authorization headers, `--password`-style flags,
- * `*_TOKEN=`-style assignments, URL user info and well-known token formats.
- * Best-effort, and generous: an unterminated quote or key block is redacted
- * to the end, since a log is never read to decide anything. Never use it on
- * what a reviewer judges; see `redactForReview`.
+ * Replaces common credentials in a log line: private keys, authorization
+ * headers, `--password`-style flags, `*_TOKEN=`-style assignments, URL user
+ * info and well-known token formats. Best-effort, and generous: an
+ * unterminated quote or key block is redacted to the end, since a log is
+ * never read to decide anything. Never use it on what a reviewer judges; see
+ * `redactForReview`.
  */
-export function redactSecrets(input: { text: string; apiKeys?: string[] }): string {
-  let text = input.text;
-  for (const apiKey of input.apiKeys ?? []) {
-    if (apiKey) text = text.split(apiKey).join("[REDACTED_KEY]");
-  }
+export function redactSecrets(text: string): string {
   return text
     .replace(
       /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
@@ -56,29 +52,22 @@ const secretName = /(?:^|_)(?:API_?KEY|KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTI
 /** Not a character of a secret-shaped value, nor of a path, host or URL it could run into. */
 const valueEnd = "(?![A-Za-z0-9_+=./~:@-])";
 /**
- * Beyond this, a string is only checked for the API keys, private keys and
- * token formats, whose patterns stay cheap; the contextual ones cost
+ * Beyond this, a string is only checked for the configured patterns, private
+ * keys and token formats, whose patterns stay cheap; the contextual ones cost
  * seconds on a few megabytes of file content.
  */
 const maxContextualLength = 262_144;
 
 /**
  * Replaces credentials in what a reviewer is shown, conservatively: only a
- * secret-shaped value (see `secretValue`) next to what names it as one, the
- * reviewer API keys in use, complete private key blocks, URL passwords and
- * well-known token formats. Crafted text cannot make it hide a destination,
- * a file or a command. Every quantifier is bounded, so it runs in linear
- * time.
+ * secret-shaped value (see `secretValue`) next to what names it as one or
+ * matching a configured pattern, complete private key blocks, URL passwords
+ * and well-known token formats. Crafted text cannot make it hide a
+ * destination, a file or a command. Every quantifier is bounded, so it runs
+ * in linear time.
  */
-export function redactForReview(input: {
-  text: string;
-  apiKeys: string[];
-  patterns: RegExp[];
-}): string {
+export function redactForReview(input: { text: string; patterns: RegExp[] }): string {
   let text = input.text;
-  for (const apiKey of input.apiKeys) {
-    if (apiKey.length >= 8) text = text.split(apiKey).join("[REDACTED_KEY]");
-  }
   for (const pattern of input.patterns) {
     text = text.replace(pattern, (match) => (secretOnly.test(match) ? "[REDACTED]" : match));
   }
@@ -145,34 +134,39 @@ function redactInContext(text: string): string {
 }
 
 /**
- * Hands the reviewer a copy of the operation, the user's intent and the
- * conversation with credentials replaced, so they never reach a model
- * provider. The original objects are never changed: they are the live tool
- * input OpenCode runs.
+ * Hands the reviewer a copy of the operation, the user's intent, the
+ * conversation and the tool calls with credentials replaced, so they never
+ * reach a model provider. The original objects are never changed: they are
+ * the live tool input OpenCode runs.
  */
 export class RedactingReviewer implements Reviewer {
   readonly #reviewer: Reviewer;
   readonly #redact: (text: string) => string;
   readonly #redactReason: (text: string) => string;
 
-  constructor(input: { reviewer: Reviewer; apiKeys: string[]; patterns: RegExp[] }) {
+  constructor(input: { reviewer: Reviewer; patterns: RegExp[] }) {
     this.#reviewer = input.reviewer;
-    this.#redact = (text) =>
-      redactForReview({ text, apiKeys: input.apiKeys, patterns: input.patterns });
+    this.#redact = (text) => redactForReview({ text, patterns: input.patterns });
     // The reason is output, never judged, so the generous log rules apply on
     // top: a key block cut at the 300-character limit, a short or quoted value.
-    this.#redactReason = (text) =>
-      redactSecrets({ text: this.#redact(text), apiKeys: input.apiKeys });
-  }
-
-  isReviewerSession(input: { sessionID: string }): boolean {
-    return this.#reviewer.isReviewerSession(input);
+    this.#redactReason = (text) => redactSecrets(this.#redact(text));
   }
 
   async review(input: ReviewRequest): Promise<ReviewVerdict> {
     const verdict = await this.#reviewer.review({
       ...input,
       resource: redactedCopy({ value: input.resource, redact: this.#redact }),
+      ...(input.toolCalls === undefined
+        ? {}
+        : {
+            toolCalls: {
+              ...input.toolCalls,
+              calls: input.toolCalls.calls.map((call) => ({
+                ...call,
+                input: redactedCopy({ value: call.input, redact: this.#redact }),
+              })),
+            },
+          }),
       ...(input.userIntent === undefined ? {} : { userIntent: this.#redact(input.userIntent) }),
       ...(input.conversation === undefined
         ? {}
@@ -208,15 +202,30 @@ function redactedConversation(input: {
 }
 
 /**
- * A deep copy of plain JSON-like data with every string redacted. Anything
- * else (a Date, a Buffer) is passed as it is; tool input is parsed JSON.
+ * A deep copy of plain JSON-like data with every string redacted, and a
+ * secret-shaped string under a key that names a credential (`apiKey`,
+ * `client_secret`) replaced whole. Anything else (a Date, a Buffer) is passed
+ * as it is; tool input is parsed JSON.
  */
-function redactedCopy(input: { value: unknown; redact: (text: string) => string }): unknown {
+function redactedCopy(input: {
+  value: unknown;
+  redact: (text: string) => string;
+  key?: string;
+}): unknown {
   const { value, redact } = input;
-  if (typeof value === "string") return redact(value);
+  if (typeof value === "string") {
+    return input.key !== undefined && secretKey(input.key) && secretOnly.test(value)
+      ? "[REDACTED]"
+      : redact(value);
+  }
   if (Array.isArray(value)) return value.map((item) => redactedCopy({ value: item, redact }));
   if (!isRecord(value) || Object.getPrototypeOf(value) !== Object.prototype) return value;
   return Object.fromEntries(
-    Object.entries(value).map(([key, item]) => [key, redactedCopy({ value: item, redact })]),
+    Object.entries(value).map(([key, item]) => [key, redactedCopy({ value: item, redact, key })]),
   );
+}
+
+/** `apiKey` and `api-key` read as `api_Key` and `api_key`. */
+function secretKey(key: string): boolean {
+  return secretName.test(key.replaceAll(/([a-z0-9])([A-Z])/g, "$1_$2").replaceAll("-", "_"));
 }

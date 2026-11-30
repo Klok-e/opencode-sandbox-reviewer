@@ -29,60 +29,42 @@ afterEach(async () => {
 });
 
 const request: ReviewRequest = {
-  source: "tool-call",
   sessionID: "session",
-  action: "bash",
-  resource: { command: "echo private" },
+  action: "shell",
+  resource: { resources: ["echo private"] },
 };
 const entry: AuditLogEntry = {
   timestamp: "2026-10-02T00:00:00.000Z",
-  backend: "agent",
   sessionID: "session",
-  source: "tool-call",
-  action: "bash",
+  action: "shell",
   command: null,
   commandTruncated: false,
   verdict: "allow",
-  confidence: null,
   durationMs: 1,
   errorCategory: null,
 };
 
 describe("AuditingReviewer", () => {
-  it.each(["agent", "decision"])(
-    "wraps %s without interpreting reason text as confidence",
-    async (backend) => {
-      const log = vi.fn();
-      const configuration = parsePluginConfiguration({
-        options: {
-          auditLog: { enabled: true, path: join(process.cwd(), "tmp", "audit.jsonl") },
-          reviewer: { backend, decision: { provider: "typesafe", apiKey: "test-key" } },
-        },
-      });
-      const decision = { verdict: "allow" as const, reason: "confidence 0.99" };
-      const reviewer = new AuditingReviewer({
-        reviewer: { review: async () => decision, isReviewerSession: () => true },
-        configuration,
-        logger: { log },
-      });
-      expect(await reviewer.review(request)).toBe(decision);
-      expect(reviewer.isReviewerSession({ sessionID: "session" })).toBe(true);
-      expect(log).toHaveBeenCalledWith(
-        expect.objectContaining({
-          backend,
-          command: null,
-          verdict: "allow",
-          confidence: null,
-          errorCategory: null,
-          durationMs: expect.any(Number),
-          timestamp: expect.any(String),
-        }),
-      );
-      expect(JSON.stringify(log.mock.calls)).not.toContain("private");
-    },
-  );
+  it("records a verdict without the command or reason by default", async () => {
+    const log = vi.fn();
+    const configuration = parsePluginConfiguration({
+      options: { auditLog: { enabled: true, path: join(process.cwd(), "tmp", "audit.jsonl") } },
+    });
+    const decision = { verdict: "allow" as const, reason: "private details" };
+    const reviewer = new AuditingReviewer({
+      reviewer: { review: async () => decision },
+      configuration,
+      logger: { log },
+    });
+    expect(await reviewer.review(request)).toBe(decision);
+    expect(log).toHaveBeenCalledExactlyOnceWith({
+      ...entry,
+      durationMs: expect.any(Number),
+      timestamp: expect.any(String),
+    });
+  });
 
-  it("records structured confidence and only explicit command opt-in", async () => {
+  it("joins shell resources by newline when command logging is enabled", async () => {
     const log = vi.fn();
     const configuration = parsePluginConfiguration({
       options: {
@@ -95,28 +77,27 @@ describe("AuditingReviewer", () => {
     });
     const reviewer = new AuditingReviewer({
       reviewer: {
-        review: async () => ({ verdict: "deny", reason: "secret", confidence: 0.7 }),
-        isReviewerSession: () => false,
+        review: async () => ({ verdict: "deny", reason: "secret" }),
       },
       configuration,
       logger: { log },
     });
-    await reviewer.review({ ...request, resource: { command: "curl --token password" } });
-    expect(log).toHaveBeenCalledWith(
-      expect.objectContaining({ confidence: 0.7, command: "curl --token=[REDACTED]" }),
+    const resource = { resources: ["echo ok", "curl --token password"] };
+    await reviewer.review({ ...request, action: "shell_unsandboxed", resource });
+    expect(log).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ verdict: "deny", command: "echo ok\ncurl --token=[REDACTED]" }),
     );
-    await reviewer.review({
-      ...request,
-      source: "permission-request",
-      resource: { pattern: "secret command" },
-    });
-    expect(log.mock.calls[1]?.[0].command).toBeNull();
+    await reviewer.review({ ...request, action: "read", resource });
+    await reviewer.review({ ...request, resource: { resources: ["echo ok", 42] } });
+    expect(log).toHaveBeenNthCalledWith(2, expect.objectContaining({ command: null }));
+    expect(log).toHaveBeenNthCalledWith(3, expect.objectContaining({ command: null }));
     expect(JSON.stringify(log.mock.calls)).not.toContain("secret");
   });
 
   it("keeps errors and decisions unchanged even when logging throws", async () => {
     const warning = vi.spyOn(process.stderr, "write").mockReturnValue(true);
-    const failure = new Error("Decision model request failed with HTTP 500. secret");
+    const failure = new Error("Reviewer timed out. secret");
     const review = vi
       .fn()
       .mockRejectedValueOnce(failure)
@@ -128,13 +109,13 @@ describe("AuditingReviewer", () => {
       options: { auditLog: { enabled: true, path: join(process.cwd(), "tmp", "audit.jsonl") } },
     });
     const reviewer = new AuditingReviewer({
-      reviewer: { review, isReviewerSession: () => false },
+      reviewer: { review },
       configuration,
       logger: { log },
     });
     await expect(reviewer.review(request)).rejects.toBe(failure);
     await expect(reviewer.review(request)).resolves.toMatchObject({ verdict: "allow" });
-    expect(log.mock.calls[0]?.[0]).toMatchObject({ errorCategory: "http", verdict: null });
+    expect(log.mock.calls[0]?.[0]).toMatchObject({ errorCategory: "timeout", verdict: null });
     expect(warning).toHaveBeenCalledTimes(1);
     expect(JSON.stringify(log.mock.calls)).not.toContain("secret");
   });
@@ -144,7 +125,6 @@ describe("AuditingReviewer", () => {
     const reviewer = new AuditingReviewer({
       reviewer: {
         review: async () => ({ verdict: "allow", reason: "safe" }),
-        isReviewerSession: () => false,
       },
       configuration: parsePluginConfiguration({ options: {} }),
       logger: { log },
@@ -204,7 +184,6 @@ describe("secure audit file", () => {
     const reviewer = new AuditingReviewer({
       reviewer: {
         review: async () => ({ verdict: "allow", reason: "safe" }),
-        isReviewerSession: () => false,
       },
       configuration: parsePluginConfiguration({ options: { auditLog: { enabled: true, path } } }),
       logger,
@@ -215,13 +194,15 @@ describe("secure audit file", () => {
 });
 
 describe("best-effort command redaction", () => {
-  it("redacts known secrets before limiting output", () => {
+  it("redacts credentials before truncating the logged command", () => {
     const address = new URL("https://example.com");
     address.username = "user";
     address.password = "pass";
-    const command = `TOKEN=secret curl --password hidden ${address.href} configured-key`;
-    const result = redactCommand({ command, apiKeys: ["configured-key"] });
-    expect(result.command).not.toMatch(/secret|hidden|user:pass|configured-key/);
+    const command = `TOKEN=secret curl --password hidden ${address.href} ${"x".repeat(2_100)}`;
+    const result = redactCommand(command);
+    expect(result.truncated).toBe(true);
+    expect(result.command).toHaveLength(2_048);
+    expect(result.command).not.toMatch(/secret|hidden|user:pass/);
   });
 
   it("omits oversized tokens and private keys in full, including multi-byte input", () => {
@@ -230,12 +211,12 @@ describe("best-effort command redaction", () => {
       "-----BEGIN PRIVATE KEY-----" + "x".repeat(MAX_COMMAND_INPUT_BYTES),
       "秘".repeat(30_000),
     ]) {
-      expect(redactCommand({ command })).toEqual({
+      expect(redactCommand(command)).toEqual({
         command: "[OMITTED_OVERSIZED_COMMAND]",
         truncated: true,
       });
     }
-    expect(redactCommand({ command: "-----BEGIN PRIVATE KEY-----secret" }).command).toBe(
+    expect(redactCommand("-----BEGIN PRIVATE KEY-----secret").command).toBe(
       "[REDACTED_PRIVATE_KEY]",
     );
   });

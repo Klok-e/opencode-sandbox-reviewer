@@ -1,0 +1,521 @@
+import { rmSync } from "node:fs";
+import { join } from "node:path";
+
+import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
+
+import type { RunGit } from "./git-status.js";
+import { createPlugin, unsandboxedAction } from "./plugin.js";
+import type { Reviewer } from "./reviewer.js";
+import type { SandboxDriver } from "./sandbox.js";
+import { testProjectDirectory } from "./test-directory.js";
+
+type Hook = (event: Record<string, unknown>) => Promise<void> | void;
+
+function createContext(
+  input: { options?: Record<string, unknown>; directory?: string; schema?: unknown } = {},
+) {
+  const hooks = new Map<string, Hook>();
+  const register = (scope: string) =>
+    vi.fn(async (name: string, callback: Hook) => {
+      hooks.set(`${scope}.${name}`, callback);
+      return { dispose: async () => undefined };
+    });
+  const field = { type: "optional boolean" };
+  const annotate = vi.fn(() => field);
+  const fields = { command: {}, background: { annotate } };
+  const mapFields = vi.fn((map: (current: typeof fields) => unknown) => ({ fields: map(fields) }));
+  const tool = { input: input.schema ?? { fields, mapFields }, description: "Run a command." };
+  const update = vi.fn((id: string, transform: (definition: typeof tool) => void) => {
+    expect(id).toBe("shell");
+    transform(tool);
+  });
+  const load = vi.fn(async (): Promise<unknown[]> => [{ type: "user", text: "Run the tests" }]);
+  const assert = vi.fn(async (_request: Record<string, unknown>) => {});
+  const context = {
+    options: input.options ?? {},
+    location: { directory: input.directory ?? join(process.cwd(), "workspace") },
+    session: {
+      hook: register("session"),
+      get: vi.fn(async () => ({ id: "session-1" })),
+      context: load,
+    },
+    tool: {
+      hook: register("tool"),
+      transform: vi.fn(async (transform: (editor: { update: typeof update }) => void) =>
+        transform({ update }),
+      ),
+    },
+    shell: { hook: register("shell") },
+    permission: { hook: register("permission"), assert },
+  };
+  const emit = async (event: { name: string; data: Record<string, unknown> }) => {
+    const hook = hooks.get(event.name);
+    if (hook === undefined) throw new Error(`Missing hook: ${event.name}`);
+    await hook(event.data);
+  };
+  return { context, emit, tool, fields, field, annotate, mapFields, load, assert };
+}
+
+function fixture(input: Parameters<typeof createContext>[0] & { runGit?: RunGit } = {}) {
+  const host = createContext(input);
+  const callEnded = vi.fn();
+  const wrapped = join(host.context.location.directory, "wrapper", "bash");
+  const sandbox = {
+    start: vi.fn<SandboxDriver["start"]>(async () => undefined),
+    wrap: vi.fn<SandboxDriver["wrap"]>(async () => ({ shell: wrapped, callEnded })),
+  };
+  const review = vi.fn<Reviewer["review"]>(async () => ({ verdict: "allow", reason: "reviewed" }));
+  const createReviewer = vi.fn(() => ({ review }));
+  const plugin = createPlugin({
+    createReviewer,
+    sandbox,
+    ...(input.runGit === undefined ? {} : { runGit: input.runGit }),
+  });
+  return {
+    ...host,
+    wrapped,
+    callEnded,
+    sandbox,
+    createReviewer,
+    review,
+    directory: host.context.location.directory,
+    setup: () => plugin.setup(host.context as never),
+    before: (data: Record<string, unknown>) => host.emit({ name: "tool.execute.before", data }),
+    after: (data: Record<string, unknown>) => host.emit({ name: "tool.execute.after", data }),
+    shellBefore: (data: Record<string, unknown>) =>
+      host.emit({ name: "shell.create.before", data }),
+    evaluate: (data: Record<string, unknown>) => host.emit({ name: "permission.evaluate", data }),
+    prompt: (messageID: string) =>
+      host.emit({
+        name: "session.prompt",
+        data: { sessionID: "session-1", messageID, prompt: { text: "go" } },
+      }),
+  };
+}
+
+const source = { type: "tool", messageID: "msg-1", id: "call-1" };
+const command = "echo ok";
+const shell = "/bin/sh";
+
+function shellCall(overrides: Record<string, unknown> = {}) {
+  return {
+    sessionID: "session-1",
+    agent: "explore",
+    messageID: source.messageID,
+    id: source.id,
+    tool: "shell",
+    input: { command, ...overrides },
+  };
+}
+
+function askEvent(overrides: Record<string, unknown> = {}) {
+  return {
+    sessionID: "session-1",
+    action: "shell",
+    resources: [command],
+    source,
+    effect: "ask",
+    ...overrides,
+  };
+}
+
+describe("sandbox reviewer plugin", () => {
+  it("starts the sandbox with the configured access before registering hooks", async () => {
+    const configuration = { allowWrite: ["cache"], denyWrite: [], allowedDomains: ["example.org"] };
+    const host = fixture({ options: { sandbox: configuration } });
+    await host.setup();
+    expect(host.sandbox.start).toHaveBeenCalledExactlyOnceWith({ configuration });
+    expect(host.sandbox.start).toHaveBeenCalledBefore(host.createReviewer);
+    expect(host.sandbox.start).toHaveBeenCalledBefore(host.context.session.hook);
+  });
+
+  it("refuses to load if the sandbox cannot start", async () => {
+    const host = fixture();
+    const error = new Error("sandbox unavailable");
+    host.sandbox.start.mockRejectedValueOnce(error);
+    await expect(host.setup()).rejects.toBe(error);
+    expect(host.createReviewer).not.toHaveBeenCalled();
+    expect(host.context.permission.hook).not.toHaveBeenCalled();
+  });
+
+  it("adds an annotated optional boolean to shell and appends the sandbox description", async () => {
+    const host = fixture({ options: { sandbox: { allowedDomains: ["example.org"] } } });
+    await host.setup();
+    expect(host.mapFields).toHaveBeenCalledOnce();
+    expect(host.annotate).toHaveBeenCalledExactlyOnceWith({
+      description: expect.stringContaining("Run the command outside the sandbox"),
+    });
+    expect(host.tool.input).toEqual({ fields: { ...host.fields, unsandboxed: host.field } });
+    expect(host.tool.description).toMatch(/^Run a command\. Commands run in a sandbox/);
+    expect(host.tool.description).toContain(host.directory);
+    expect(host.tool.description).toContain("Network access is limited to example.org");
+  });
+
+  it.each([
+    { fields: { background: { annotate: vi.fn() } } },
+    { fields: {}, mapFields: vi.fn() },
+    { fields: { background: {} }, mapFields: vi.fn() },
+  ])("refuses a shell schema missing the required APIs", async (schema) => {
+    await expect(fixture({ schema }).setup()).rejects.toThrow(
+      /cannot add the unsandboxed parameter/,
+    );
+  });
+
+  it("wraps only the registered command in its resolved working directory", async () => {
+    const host = fixture();
+    await host.setup();
+    await host.before(shellCall({ workdir: "nested" }));
+    const unmatched = [
+      { command: "echo other", cwd: "nested", shell },
+      { command, cwd: host.directory, shell },
+    ];
+    for (const event of unmatched) {
+      await host.shellBefore(event);
+      expect(event.shell).toBe(shell);
+    }
+    expect(host.sandbox.wrap).not.toHaveBeenCalled();
+
+    const event = { command, cwd: "nested", shell };
+    await host.shellBefore(event);
+    expect(event.shell).toBe(host.wrapped);
+    expect(host.sandbox.wrap).toHaveBeenCalledExactlyOnceWith({
+      command,
+      cwd: join(host.directory, "nested"),
+      shell,
+      directory: host.directory,
+      configuration: { allowWrite: [], denyWrite: [], allowedDomains: [] },
+    });
+    expect(host.assert).not.toHaveBeenCalled();
+  });
+
+  it("leaves a pending unsandboxed call unclaimed and wraps an identical waiting call", async () => {
+    const host = fixture();
+    await host.setup();
+    const approval = Promise.withResolvers<void>();
+    host.assert.mockReturnValueOnce(approval.promise);
+    const pending = host.before(shellCall({ unsandboxed: true }));
+    expect(host.assert).toHaveBeenCalledOnce();
+
+    const reviewing = { command, cwd: host.directory, shell };
+    await host.shellBefore(reviewing);
+    expect(reviewing.shell).toBe(shell);
+    expect(host.sandbox.wrap).not.toHaveBeenCalled();
+
+    await host.before({ ...shellCall(), id: "sandboxed" });
+    const waiting = { command, cwd: host.directory, shell };
+    await host.shellBefore(waiting);
+    expect(waiting.shell).toBe(host.wrapped);
+    const waitingAsk = askEvent({ source: { ...source, id: "sandboxed" } });
+    await host.evaluate(waitingAsk);
+    expect(waitingAsk).toMatchObject({ effect: "allow", message: "Runs in the sandbox." });
+
+    approval.resolve();
+    await pending;
+    const approved = { command, cwd: host.directory, shell };
+    await host.shellBefore(approved);
+    expect(approved.shell).toBe(shell);
+    expect(host.sandbox.wrap).toHaveBeenCalledOnce();
+    const approvedAsk = askEvent();
+    await host.evaluate(approvedAsk);
+    expect(approvedAsk).toMatchObject({
+      effect: "allow",
+      message: "A review allowed this command to run outside the sandbox.",
+    });
+    expect(host.review).not.toHaveBeenCalled();
+  });
+
+  it("wraps an identical waiting call before claiming an approved unsandboxed call", async () => {
+    const host = fixture();
+    await host.setup();
+    await host.before(shellCall({ unsandboxed: true }));
+    await host.before({ ...shellCall(), id: "waiting" });
+
+    const first = { command, cwd: host.directory, shell };
+    const second = { ...first };
+    await host.shellBefore(first);
+    await host.shellBefore(second);
+    expect(first.shell).toBe(host.wrapped);
+    expect(second.shell).toBe(shell);
+    expect(host.sandbox.wrap).toHaveBeenCalledOnce();
+
+    const sandboxed = askEvent({ source: { ...source, id: "waiting" } });
+    const unsandboxed = askEvent();
+    await host.evaluate(sandboxed);
+    await host.evaluate(unsandboxed);
+    expect(sandboxed).toMatchObject({ effect: "allow", message: "Runs in the sandbox." });
+    expect(unsandboxed).toMatchObject({
+      effect: "allow",
+      message: "A review allowed this command to run outside the sandbox.",
+    });
+    expect(host.review).not.toHaveBeenCalled();
+  });
+
+  it("claims each waiting call once when two identical wraps are in flight", async () => {
+    const host = fixture();
+    await host.setup();
+    const ready = Promise.withResolvers<void>();
+    const firstEnded = vi.fn();
+    const secondEnded = vi.fn();
+    host.sandbox.wrap.mockImplementationOnce(async () => {
+      await ready.promise;
+      return { shell: host.wrapped, callEnded: firstEnded };
+    });
+    host.sandbox.wrap.mockImplementationOnce(async () => {
+      await ready.promise;
+      return { shell: host.wrapped, callEnded: secondEnded };
+    });
+    const firstCall = shellCall();
+    const secondCall = { ...shellCall(), id: "call-2" };
+    await host.before(firstCall);
+    await host.before(secondCall);
+    const first = { command, cwd: host.directory, shell };
+    const second = { ...first };
+    const starting = [host.shellBefore(first), host.shellBefore(second)];
+    expect(host.sandbox.wrap).toHaveBeenCalledTimes(2);
+    const unmatched = { ...first };
+    await host.shellBefore(unmatched);
+    expect(unmatched.shell).toBe(shell);
+    expect(host.sandbox.wrap).toHaveBeenCalledTimes(2);
+    ready.resolve();
+    await Promise.all(starting);
+
+    for (const event of [first, second]) expect(event.shell).toBe(host.wrapped);
+    for (const call of [firstCall, secondCall]) {
+      const ask = askEvent({ source: { ...source, id: call.id } });
+      await host.evaluate(ask);
+      expect(ask).toMatchObject({ effect: "allow", message: "Runs in the sandbox." });
+      await host.after(call);
+    }
+    expect(firstEnded).toHaveBeenCalledOnce();
+    expect(secondEnded).toHaveBeenCalledOnce();
+    expect(host.review).not.toHaveBeenCalled();
+  });
+
+  it("allows all asks for a sandboxed source call and signals its end once", async () => {
+    const host = fixture();
+    await host.setup();
+    const call = shellCall();
+    await host.before(call);
+    await host.shellBefore({ command, cwd: host.directory, shell });
+    for (const action of ["shell", "external_directory", "read"]) {
+      const event = askEvent({ action });
+      await host.evaluate(event);
+      expect(event).toMatchObject({ effect: "allow", message: "Runs in the sandbox." });
+    }
+    expect(host.review).not.toHaveBeenCalled();
+    await host.after(call);
+    await host.after(call);
+    expect(host.callEnded).toHaveBeenCalledOnce();
+
+    const later = askEvent();
+    await host.evaluate(later);
+    expect(later).toMatchObject({ effect: "allow", message: "reviewed" });
+    expect(host.review).toHaveBeenCalledOnce();
+  });
+
+  it("reviews unmatched shell asks and other tools, using the verdict reason", async () => {
+    const host = fixture();
+    await host.setup();
+    await host.before(shellCall());
+    await host.shellBefore({ command: "echo other", cwd: host.directory, shell });
+    const shellAsk = askEvent();
+    await host.evaluate(shellAsk);
+    expect(shellAsk).toMatchObject({ effect: "allow", message: "reviewed" });
+
+    host.review.mockResolvedValueOnce({ verdict: "deny", reason: "restricted file" });
+    const readAsk = askEvent({ action: "read", resources: ["private.txt"], source: undefined });
+    await host.evaluate(readAsk);
+    expect(readAsk).toMatchObject({
+      effect: "deny",
+      message: expect.stringContaining("restricted file"),
+    });
+    expect(host.review).toHaveBeenCalledTimes(2);
+  });
+
+  it("reviews a not-yet-started call's shell ask under an allow rule but leaves other rule effects alone", async () => {
+    const host = fixture();
+    await host.setup();
+    await host.before(shellCall());
+    host.review.mockResolvedValueOnce({ verdict: "deny", reason: "outside requested scope" });
+    const allowed = askEvent({ effect: "allow" });
+    await host.evaluate(allowed);
+    expect(allowed).toMatchObject({
+      effect: "deny",
+      message: expect.stringContaining("outside requested scope"),
+    });
+    const unmatched = askEvent({ effect: "allow", source: { ...source, id: "unmatched" } });
+    await host.evaluate(unmatched);
+    expect(unmatched).toMatchObject({ effect: "allow", message: "reviewed" });
+
+    for (const event of [
+      askEvent({ effect: "deny", message: "rule denied" }),
+      askEvent({ action: "read", effect: "allow", message: "rule allowed" }),
+      askEvent({ source: undefined, effect: "allow", message: "rule allowed" }),
+    ]) {
+      const original = { ...event };
+      await host.evaluate(event);
+      expect(event).toEqual(original);
+    }
+    expect(host.review).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([false, true])(
+    "preserves explicit effects for a started call (unsandboxed: %s)",
+    async (unsandboxed) => {
+      const host = fixture();
+      await host.setup();
+      await host.before(shellCall({ unsandboxed }));
+      await host.shellBefore({ command, cwd: host.directory, shell });
+      for (const effect of ["allow", "deny"]) {
+        const event = askEvent({ effect, message: `rule: ${effect}` });
+        await host.evaluate(event);
+        expect(event).toMatchObject({ effect, message: `rule: ${effect}` });
+      }
+      expect(host.review).not.toHaveBeenCalled();
+    },
+  );
+
+  it("denies an ask when the reviewer throws", async () => {
+    const host = fixture();
+    await host.setup();
+    host.review.mockRejectedValueOnce(new Error("review timed out"));
+    const event = askEvent();
+    await host.evaluate(event);
+    expect(event).toMatchObject({
+      effect: "deny",
+      message: expect.stringContaining("review was unavailable"),
+    });
+  });
+
+  it("reviews an explicit rule allow for unsandboxed shell but preserves a rule deny", async () => {
+    const host = fixture();
+    await host.setup();
+    host.review.mockResolvedValueOnce({ verdict: "deny", reason: "outside requested scope" });
+    const allowed = askEvent({ action: unsandboxedAction, effect: "allow" });
+    await host.evaluate(allowed);
+    expect(allowed).toMatchObject({
+      effect: "deny",
+      message: expect.stringContaining("outside requested scope"),
+    });
+    const denied = askEvent({ action: unsandboxedAction, effect: "deny", message: "rule denied" });
+    await host.evaluate(denied);
+    expect(denied).toMatchObject({ effect: "deny", message: "rule denied" });
+    expect(host.review).toHaveBeenCalledOnce();
+  });
+
+  it("asserts permission for an unsandboxed call and does not wrap it after approval", async () => {
+    const host = fixture();
+    await host.setup();
+    host.assert.mockImplementationOnce(async (request) => {
+      const event = { ...request, effect: "ask" };
+      await host.evaluate(event);
+      expect(event).toMatchObject({ effect: "allow", message: "reviewed" });
+    });
+    const call = shellCall({ workdir: "nested", unsandboxed: true });
+    await host.before(call);
+    expect(host.assert).toHaveBeenCalledExactlyOnceWith({
+      sessionID: call.sessionID,
+      agent: call.agent,
+      action: unsandboxedAction,
+      resources: [command],
+      metadata: { command, workdir: join(host.directory, "nested") },
+      source,
+    });
+    const start = { command, cwd: "nested", shell };
+    await host.shellBefore(start);
+    expect(start.shell).toBe(shell);
+    expect(host.sandbox.wrap).not.toHaveBeenCalled();
+    const event = askEvent();
+    await host.evaluate(event);
+    expect(event).toMatchObject({
+      effect: "allow",
+      message: "A review allowed this command to run outside the sandbox.",
+    });
+    expect(host.review).toHaveBeenCalledOnce();
+    await host.after(call);
+    expect(host.callEnded).not.toHaveBeenCalled();
+  });
+
+  it("forgets an unsandboxed call when its assertion is rejected and rethrows", async () => {
+    const host = fixture();
+    await host.setup();
+    const error = new Error("assert denied");
+    host.assert.mockRejectedValueOnce(error);
+    await expect(host.before(shellCall({ unsandboxed: true }))).rejects.toBe(error);
+    await host.shellBefore({ command, cwd: host.directory, shell });
+    await host.evaluate(askEvent());
+    expect(host.review).toHaveBeenCalledOnce();
+    expect(host.sandbox.wrap).not.toHaveBeenCalled();
+  });
+
+  it("uses the call's workdir to attach git status only to discarding shell asks", async () => {
+    const runGit = vi.fn<RunGit>(async () => " M notes.txt\n");
+    const host = fixture({ runGit });
+    await host.setup();
+    await host.before(shellCall({ command: "git restore notes.txt", workdir: "nested" }));
+    const workdir = join(host.directory, "nested");
+    await host.evaluate(askEvent({ resources: ["git restore notes.txt"] }));
+    await host.evaluate(askEvent({ resources: ["git status"] }));
+    await host.evaluate(askEvent({ action: "write", resources: ["git restore notes.txt"] }));
+    expect(runGit).toHaveBeenCalledExactlyOnceWith({ cwd: workdir, args: expect.any(Array) });
+    expect(host.review.mock.calls.map(([request]) => request.resource)).toEqual([
+      {
+        resources: ["git restore notes.txt"],
+        metadata: undefined,
+        workdir,
+        gitStatus: { output: " M notes.txt\n", complete: true },
+      },
+      { resources: ["git status"], metadata: undefined, workdir },
+      { resources: ["git restore notes.txt"], metadata: undefined, workdir },
+    ]);
+  });
+
+  it("includes recent tool calls from the requesting session in the review", async () => {
+    const host = fixture();
+    await host.setup();
+    const input = { filePath: "notes.txt", content: "hello" };
+    host.load.mockResolvedValue([
+      { type: "user", text: "write notes" },
+      {
+        type: "assistant",
+        sessionID: "session-1",
+        content: [{ type: "tool", name: "write", state: { status: "completed", input } }],
+      },
+    ]);
+    await host.evaluate(askEvent());
+    expect(host.review).toHaveBeenCalledWith(
+      expect.objectContaining({
+        userIntent: "write notes",
+        toolCalls: { calls: [{ tool: "write", status: "completed", input }], incomplete: false },
+      }),
+    );
+  });
+
+  it("denies a missing read target without consulting the reviewer", async () => {
+    const directory = testProjectDirectory();
+    onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+    const host = fixture({ directory, options: { nonexistentPath: "deny" } });
+    await host.setup();
+    const event = askEvent({ action: "read", resources: [join(directory, "missing")] });
+    await host.evaluate(event);
+    expect(event).toMatchObject({
+      effect: "deny",
+      message: expect.stringContaining("the path does not exist"),
+    });
+    expect(host.review).not.toHaveBeenCalled();
+  });
+
+  it("re-reviews when a prompt arrives during a review even if the text repeats", async () => {
+    const host = fixture();
+    await host.setup();
+    await host.prompt("msg_1");
+    host.review.mockImplementationOnce(async () => {
+      await host.prompt("msg_2");
+      return { verdict: "deny", reason: "stale" };
+    });
+    const event = askEvent();
+    await host.evaluate(event);
+    expect(event).toMatchObject({ effect: "allow", message: "reviewed" });
+    expect(host.review).toHaveBeenCalledTimes(2);
+  });
+});

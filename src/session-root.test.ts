@@ -111,15 +111,20 @@ describe("parentIdentifier", () => {
 function tracker(roots: Record<string, string | undefined>) {
   return createIntentTracker({
     rootSession: async (sessionID) => roots[sessionID],
-    conversation: async (root) => ({ userIntent: `intent of ${root}` }),
-    conversationEnabled: true,
+    conversation: async (root) => ({
+      userIntent: `intent of ${root}`,
+      conversation: { turns: [], incomplete: false },
+    }),
   });
 }
 
 describe("createIntentTracker", () => {
   it("hands a child session's review the root session's context", async () => {
     const intent = await tracker({ child: "root" }).begin("child");
-    await expect(intent.context()).resolves.toEqual({ userIntent: "intent of root" });
+    await expect(intent.context()).resolves.toEqual({
+      userIntent: "intent of root",
+      conversation: { turns: [], incomplete: false },
+    });
   });
 
   it("marks a review stale when the root session is prompted, but not for the child's own prompts", async () => {
@@ -144,8 +149,7 @@ describe("createIntentTracker", () => {
     const root = Promise.withResolvers<string | undefined>();
     const intents = createIntentTracker({
       rootSession: () => root.promise,
-      conversation: async () => ({}),
-      conversationEnabled: false,
+      conversation: async () => ({ conversation: { turns: [], incomplete: false } }),
     });
     const pending = intents.begin("child");
     intents.prompted("root");
@@ -161,11 +165,5 @@ describe("createIntentTracker", () => {
     });
     intents.prompted("child");
     expect(intent.changed()).toBe(true);
-    const disabled = createIntentTracker({
-      rootSession: async () => undefined,
-      conversation: async () => ({}),
-      conversationEnabled: false,
-    });
-    await expect((await disabled.begin("child")).context()).resolves.toEqual({});
   });
 });

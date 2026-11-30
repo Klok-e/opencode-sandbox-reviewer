@@ -1,4 +1,3 @@
-import type { PluginConfiguration } from "./config.js";
 import { isRecord, textFromParts, withTimeout } from "./shared.js";
 
 export const HISTORY_TIMEOUT_MS = 1_000;
@@ -61,9 +60,7 @@ export function conversationFromMessages(input: {
   includeAssistant: boolean;
   live?: LivePrompt;
 }): ConversationContext {
-  const messages =
-    isRecord(input.messages) && "data" in input.messages ? input.messages.data : input.messages;
-  if (!Array.isArray(messages)) throw new Error("Session history did not return messages.");
+  const messages = historyMessages(input.messages);
   let incomplete = false;
   const turns: ConversationTurn[] = [];
   const replies = createReplyTracker();
@@ -91,6 +88,13 @@ export function conversationFromMessages(input: {
   const conversation = boundedConversation(turns);
   conversation.incomplete ||= incomplete;
   return conversation;
+}
+
+/** The message list of a session history, bare or wrapped in `{data}`. */
+function historyMessages(input: unknown): unknown[] {
+  const messages = isRecord(input) && "data" in input ? input.data : input;
+  if (!Array.isArray(messages)) throw new Error("Session history did not return messages.");
+  return messages;
 }
 
 function withLivePrompt(input: { messages: unknown[]; live: LivePrompt | undefined }): unknown[] {
@@ -173,12 +177,7 @@ function hasCompaction(input: { message: Record<string, unknown>; parts: unknown
 }
 
 function excluded(info: Record<string, unknown>): boolean {
-  return Boolean(
-    info.synthetic ||
-    info.ignored ||
-    info.summary === true ||
-    info.agent === "auto-approval-reviewer",
-  );
+  return Boolean(info.synthetic || info.ignored || info.summary === true);
 }
 
 function excludedMessage(message: Record<string, unknown>): boolean {
@@ -381,11 +380,8 @@ export async function readConversation(input: {
   /** The history as turns, with the live prompt placed in it. */
   load(live: LivePrompt | undefined): Promise<ConversationContext>;
   latest(): LivePrompt | undefined;
-  configuration: PluginConfiguration["conversation"];
-}): Promise<{ userIntent?: string; conversation?: ConversationContext }> {
+}): Promise<{ userIntent?: string; conversation: ConversationContext }> {
   const latest = input.latest();
-  // Disabled, the reviewer sees the captured prompt only.
-  if (!input.configuration.enabled) return latest === undefined ? {} : { userIntent: latest.text };
   let conversation: ConversationContext;
   try {
     conversation = await withTimeout({
@@ -406,4 +402,117 @@ export async function readConversation(input: {
     conversation.turns.findLast((turn) => turn.role === "user" && turn.source !== "question-answer")
       ?.text;
   return { userIntent, conversation };
+}
+
+type ToolCall = { tool: string; status: string; input: unknown };
+export type ToolCallContext = {
+  calls: ToolCall[];
+  /** Older calls or long input values were left out; not a guarantee of completeness when false. */
+  incomplete: boolean;
+};
+
+const MAX_TOOL_CALLS = 20;
+const MAX_TOOL_CALL_CHARACTERS = 12_000;
+const MAX_TOOL_INPUT_STRING_CHARS = 1_000;
+
+/**
+ * Tools that only look things up and change nothing, left out as Claude
+ * Code's auto mode leaves them out: they say little about what the agent did.
+ * Question answers are conversation turns of their own.
+ */
+const lookupTools = new Set([
+  "read",
+  "glob",
+  "grep",
+  "list",
+  "lsp",
+  "question",
+  "todowrite",
+  "skill",
+]);
+
+/**
+ * The session's own tool calls since its latest user message (a live prompt
+ * included), inputs only: a tool's output is where injected text would come
+ * from, so the reviewer never sees it. The newest calls are kept within the
+ * count and character budgets, and listed oldest first.
+ */
+export function toolCallsFromMessages(input: {
+  messages: unknown;
+  sessionID: string;
+  live?: LivePrompt;
+}): ToolCallContext {
+  const messages = withLivePrompt({ messages: historyMessages(input.messages), live: input.live });
+  let calls: ToolCall[] = [];
+  let incomplete = false;
+  for (const message of messages) {
+    if (!isRecord(message)) continue;
+    if (message.sessionID !== undefined && message.sessionID !== input.sessionID) continue;
+    // Checked before exclusion: a compaction summary is an excluded message.
+    if (hasCompaction({ message, parts: message.content })) {
+      incomplete = true;
+      continue;
+    }
+    if (excludedMessage(message)) continue;
+    if (message.type === "user") {
+      calls = [];
+      incomplete = false;
+      continue;
+    }
+    if (message.type !== "assistant" || !Array.isArray(message.content)) continue;
+    for (const part of message.content) {
+      const call = toolCall(part);
+      if (call === undefined) continue;
+      incomplete ||= call.shortened;
+      calls.push(call.call);
+    }
+  }
+  const kept: ToolCall[] = [];
+  let characters = 0;
+  for (const call of calls.toReversed()) {
+    const size = JSON.stringify(call).length;
+    if (kept.length === MAX_TOOL_CALLS || characters + size > MAX_TOOL_CALL_CHARACTERS) break;
+    kept.unshift(call);
+    characters += size;
+  }
+  return { calls: kept, incomplete: incomplete || kept.length !== calls.length };
+}
+
+function toolCall(part: unknown): { call: ToolCall; shortened: boolean } | undefined {
+  if (!isRecord(part) || part.type !== "tool" || typeof part.name !== "string") return undefined;
+  if (lookupTools.has(part.name)) return undefined;
+  const state = part.state;
+  // A streaming call's input is still partial text.
+  if (!isRecord(state) || typeof state.status !== "string" || !isRecord(state.input)) {
+    return undefined;
+  }
+  const shortened = { value: false };
+  return {
+    call: {
+      tool: part.name,
+      status: state.status,
+      input: shortStrings({ value: state.input, shortened }),
+    },
+    shortened: shortened.value,
+  };
+}
+
+/** A copy with every long string cut, so one large file write cannot crowd out the other calls. */
+function shortStrings(input: { value: unknown; shortened: { value: boolean } }): unknown {
+  const { value, shortened } = input;
+  if (typeof value === "string") {
+    if (value.length <= MAX_TOOL_INPUT_STRING_CHARS) return value;
+    shortened.value = true;
+    // Cut, a key block would lose the end marker redaction recognizes it by.
+    if (value.includes("PRIVATE KEY-----")) {
+      return `[${value.length.toLocaleString("en-US")} characters holding a private key left out]`;
+    }
+    const rest = value.length - MAX_TOOL_INPUT_STRING_CHARS;
+    return `${value.slice(0, MAX_TOOL_INPUT_STRING_CHARS)}…[${rest.toLocaleString("en-US")} more characters]`;
+  }
+  if (Array.isArray(value)) return value.map((item) => shortStrings({ value: item, shortened }));
+  if (!isRecord(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([key, item]) => [key, shortStrings({ value: item, shortened })]),
+  );
 }

@@ -8,7 +8,6 @@ function reviewerFailing(times: number) {
   const calls: string[] = [];
   return {
     calls,
-    isReviewerSession: (input: { sessionID: string }) => input.sessionID === "reviewer",
     review: async (input: { sessionID: string }): Promise<ReviewVerdict> => {
       calls.push(input.sessionID);
       if (calls.length <= times) throw new Error(`failure ${calls.length}`);
@@ -17,7 +16,7 @@ function reviewerFailing(times: number) {
   };
 }
 
-const request = { source: "tool-call" as const, sessionID: "s", action: "read", resource: {} };
+const request = { sessionID: "s", action: "read", resource: {} };
 
 describe("RetryingReviewer", () => {
   it("settles on the first verdict and never retries a success", async () => {
@@ -45,7 +44,6 @@ describe("RetryingReviewer", () => {
     let calls = 0;
     const reviewer = new RetryingReviewer({
       reviewer: {
-        isReviewerSession: () => false,
         review: async () => {
           calls += 1;
           throw new OversizeError("too large");
@@ -55,11 +53,5 @@ describe("RetryingReviewer", () => {
     });
     await expect(reviewer.review(request)).rejects.toThrow("too large");
     expect(calls).toBe(1);
-  });
-
-  it("keeps the wrapped reviewer's own sessions out of the review flow", () => {
-    const reviewer = new RetryingReviewer({ reviewer: reviewerFailing(0), maxAttempts: 2 });
-    expect(reviewer.isReviewerSession({ sessionID: "reviewer" })).toBe(true);
-    expect(reviewer.isReviewerSession({ sessionID: "other" })).toBe(false);
   });
 });

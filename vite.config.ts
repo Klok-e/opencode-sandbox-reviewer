@@ -5,22 +5,13 @@ import { defineConfig } from "vite-plus";
 // checks (`staged`). The unit tests have their own `vitest.config.ts`.
 export default defineConfig({
   // `vp pack` (tsdown).
-  pack: [
-    {
-      entry: ["src/index.ts"],
-      format: ["cjs", "esm"],
-      dts: true,
-      clean: true,
-      fixedExtension: false,
-    },
-    {
-      // The `stats` command; ESM only, as it is never imported.
-      entry: { bin: "src/bin.ts" },
-      format: ["esm"],
-      dts: false,
-      fixedExtension: false,
-    },
-  ],
+  pack: {
+    entry: ["src/index.ts"],
+    format: ["cjs", "esm"],
+    dts: true,
+    clean: true,
+    fixedExtension: false,
+  },
 
   // `vp fmt` (Oxfmt).
   fmt: {

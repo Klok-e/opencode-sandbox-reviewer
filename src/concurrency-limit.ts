@@ -2,8 +2,8 @@ import type { Reviewer, ReviewRequest, ReviewVerdict } from "./reviewer.js";
 
 /**
  * Caps how many reviews run at once, so a burst of parallel tool calls cannot
- * start an unbounded number of reviewer sessions or model requests. A review
- * waits for a free slot at most `waitMs`; past that it escalates to a human.
+ * start an unbounded number of reviews. A review waits for a free slot at most
+ * `waitMs`; past that it fails.
  */
 export class ConcurrencyLimitedReviewer implements Reviewer {
   readonly #reviewer: Reviewer;
@@ -18,16 +18,9 @@ export class ConcurrencyLimitedReviewer implements Reviewer {
     this.#waitMs = input.waitMs;
   }
 
-  isReviewerSession(input: { sessionID: string }): boolean {
-    return this.#reviewer.isReviewerSession(input);
-  }
-
   async review(input: ReviewRequest): Promise<ReviewVerdict> {
     if (!(await this.#acquire())) {
-      return {
-        verdict: "escalate",
-        reason: `All ${this.#maxConcurrent} review slots stayed busy; a human should review it.`,
-      };
+      throw new Error(`All ${this.#maxConcurrent} review slots stayed busy.`);
     }
     try {
       return await this.#reviewer.review(input);

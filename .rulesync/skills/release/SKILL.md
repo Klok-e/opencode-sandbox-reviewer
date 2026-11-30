@@ -1,7 +1,7 @@
 ---
 name: release
 description: >-
-  Release a new version of opencode-auto-approval-plugin end to end: select a
+  Release a new version of opencode-sandbox-reviewer end to end: select a
   semantic version, prepare release notes, open and merge a release PR, publish
   a GitHub Release, monitor OIDC npm publishing, and clean up. Use when asked
   to publish or perform a production release.
