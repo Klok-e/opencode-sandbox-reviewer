@@ -194,10 +194,10 @@ reviewer does, including the decision backend's `onOversize: "agent"` fallback.
   - Claude Code gets only its `Read`, `Glob` and `Grep` tools, `permissionMode: "auto"`, and no
     settings from disk — no CLAUDE.md, hooks, MCP servers, plugins or permission rules from you or
     the project. A call auto mode cannot decide is denied.
-  - Codex inspects the workspace through shell commands, so it runs in the `read-only` sandbox
+  - Codex inspects files through shell commands, so it runs in the `read-only` sandbox
     without network access or web search, with `approval_policy = "never"` so that no request
-    can lift the sandbox (a command the sandbox blocks fails), and without the project's
-    `AGENTS.md` or `.codex/config.toml`: the review marks the project directory and every
+    can lift the sandbox (a command the sandbox blocks fails). It loads `AGENTS.md`
+    instructions as Codex normally does, but not the project's `.codex/config.toml`: the review marks the project directory and every
     directory above it as untrusted — and, when the project path goes through a symlink, its
     resolved path and the directories above that too — so the project's `.codex/config.toml`
     cannot add MCP servers or change any other setting even when you trusted the project in

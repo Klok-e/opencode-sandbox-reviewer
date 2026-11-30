@@ -43,13 +43,13 @@ export type RunCodexCli = (input: {
 }) => Promise<string>;
 
 const codexReviewerInstructions =
-  "You are a security reviewer. You may inspect the workspace only by reading files and searching them. Never modify files, access the network, use MCP tools, or delegate work.";
+  "You are a security reviewer. You may inspect files, inside or outside the workspace, only by reading and searching them. Never modify files, access the network, use MCP tools, or delegate work.";
 
 /**
- * The agent reviewer on Codex through the Codex SDK. Codex inspects the
- * workspace through shell commands, so the session runs in the read-only
- * sandbox without network access, ignores the project's AGENTS.md and
- * `.codex/config.toml` and the user's MCP servers, plugins, hooks, memories
+ * The agent reviewer on Codex through the Codex SDK. Codex inspects files
+ * through shell commands, so the session runs in the read-only sandbox
+ * without network access, loads AGENTS.md instructions as Codex does, ignores
+ * the project's `.codex/config.toml` and the user's MCP servers, plugins, hooks, memories
  * and `notify` command, and never asks for approval: nobody is there to
  * answer, and an approved request could run a command outside the read-only
  * sandbox. A command the sandbox blocks simply fails.
@@ -137,8 +137,6 @@ export class CodexReviewer implements Reviewer {
       codexPathOverride: binary,
       config: {
         developer_instructions: codexReviewerInstructions,
-        // The project's AGENTS.md is repository content, not the user's policy.
-        project_doc_max_bytes: 0,
       },
       configOverrides: [...baseOverrides, ...mcpServerOverrides(servers)],
     });

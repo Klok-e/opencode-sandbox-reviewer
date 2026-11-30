@@ -144,7 +144,7 @@ describe("CodexReviewer", () => {
     expect(codex.codex).toEqual([
       {
         codexPathOverride: codexBinary,
-        config: expect.objectContaining({ project_doc_max_bytes: 0 }),
+        config: expect.not.objectContaining({ project_doc_max_bytes: expect.anything() }),
         configOverrides: [
           untrusted,
           ...extensions,
