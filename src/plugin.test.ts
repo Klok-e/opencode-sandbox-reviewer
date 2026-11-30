@@ -149,6 +149,8 @@ describe("sandbox reviewer plugin", () => {
     expect(host.tool.description).toMatch(/^Run a command\. Commands run in a sandbox/);
     expect(host.tool.description).toContain(host.directory);
     expect(host.tool.description).toContain("Network access is limited to example.org");
+    expect(host.tool.description).toContain("XDG_RUNTIME_DIR");
+    expect(host.tool.description).toContain("retry once with unsandboxed: true");
   });
 
   it.each([

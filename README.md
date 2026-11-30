@@ -49,7 +49,11 @@ recommended.
 ## The sandbox
 
 The plugin adds an `unsandboxed` parameter to the `shell` tool and describes the sandbox in the
-tool's description, so the agent knows what fails there and how to retry.
+tool's description, so the agent knows what fails there and how to retry. The description names
+the locations that commonly trip tools (the home directory outside the caches, `XDG_RUNTIME_DIR`,
+other programs' Unix sockets) and tells the agent to retry once with `unsandboxed: true` when a
+failure could be the sandbox, rather than investigating or working around it. That trades a few
+more reviews for less time lost on misdiagnosed failures.
 
 | Inside the sandbox | Default                                                                                                                                                                            |
 | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
