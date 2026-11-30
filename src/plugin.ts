@@ -57,6 +57,11 @@ function nonexistentPathMessage(input: { action: string; path: string }): string
   return `Denied the "${input.action}" operation for ${quotedReason(input.path)} without a review: the path does not exist. Check the path and retry with one that exists.`;
 }
 
+/** The failure of a sandboxed call that created files OpenCode, git or direnv would load. */
+function protectedCreatedMessage(paths: readonly string[]): string {
+  return `The command created protected files, which sandboxed commands may not create: ${paths.join(", ")}. Each was renamed to <path>.sandbox-created-<time> and is not used. If it is needed, create it again with an unsandboxed command, which is reviewed.`;
+}
+
 const unsandboxedDescription =
   "Run the command outside the sandbox. Only for a command that is needed and failed because of the sandbox: a write outside the writable paths, a protected file, or a network request. The request is reviewed; a denial says why.";
 
@@ -116,7 +121,7 @@ type ShellCall = {
   /** The absolute directory the command runs in. */
   cwd: string;
   state: "waiting" | "reviewing" | "approved" | "sandboxed" | "unsandboxed";
-  callEnded?: () => void;
+  callEnded?: () => Promise<string[]>;
   expiresAt: number;
 };
 
@@ -367,10 +372,12 @@ export function createPlugin(
         call.callEnded = wrapped.callEnded;
       });
 
-      await context.tool.hook("execute.after", (event) => {
+      await context.tool.hook("execute.after", async (event) => {
         const key = callKey(event);
-        calls.get(key)?.callEnded?.();
+        const call = calls.get(key);
         calls.delete(key);
+        const moved = (await call?.callEnded?.()) ?? [];
+        if (moved.length > 0) throw new Error(protectedCreatedMessage(moved));
       });
     },
   };

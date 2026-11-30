@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { rmSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
@@ -64,15 +64,22 @@ function within(input: { path: string; root: string }): boolean {
   return rest === "" || (rest !== ".." && !rest.startsWith(`..${sep}`) && !isAbsolute(rest));
 }
 
-export type SandboxPaths = { allowWrite: string[]; denyWrite: string[] };
+export type SandboxPaths = {
+  allowWrite: string[];
+  /** Existing protected paths, bound read-only. */
+  denyWrite: string[];
+  /** Missing protected paths, checked after the command instead (see `quarantineCreated`). */
+  missing: string[];
+};
 
 /**
  * The writable and the protected paths for one command, read when it starts so
  * a cache or a repository created since is covered. Only existing writable
  * paths are bound. A protected path counts only inside a writable one, and the
- * `.git` entries only when `.git` is a directory: protecting a missing path
- * creates a placeholder for it while the command runs, and a placeholder
- * `.git` would hide the repository around the workspace.
+ * `.git` entries only when `.git` is a directory, so a sandboxed `git init`
+ * keeps its hooks and config. Only existing protected paths are bound: the
+ * sandbox holds a missing one with a `/dev/null` placeholder in the workspace
+ * while the command runs, which breaks tools that scan the workspace.
  */
 export async function sandboxPaths(input: {
   configuration: PluginConfiguration["sandbox"];
@@ -96,8 +103,48 @@ export async function sandboxPaths(input: {
     ...configuration.denyWrite.map(expand),
     ...(input.privatePaths ?? []),
   ];
-  const denyWrite = candidates.filter((path) => allowWrite.some((root) => within({ path, root })));
-  return { allowWrite: [...new Set(allowWrite)], denyWrite: [...new Set(denyWrite)] };
+  const covered = [
+    ...new Set(candidates.filter((path) => allowWrite.some((root) => within({ path, root })))),
+  ];
+  const present = await Promise.all(covered.map((path) => linkExists(path)));
+  return {
+    allowWrite: [...new Set(allowWrite)],
+    denyWrite: covered.filter((_path, index) => present[index]),
+    missing: covered.filter((_path, index) => !present[index]),
+  };
+}
+
+/** Whether anything, a dangling symlink included, is at `path`. */
+async function linkExists(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Renames aside each of `paths` that exists now: protected paths that were
+ * missing when a sandboxed command started, so whatever that command created
+ * there is never loaded by OpenCode, git or direnv. Renaming keeps it for the
+ * user to inspect. Returns the paths that were moved.
+ */
+export async function quarantineCreated(input: {
+  paths: readonly string[];
+  now?: () => number;
+}): Promise<string[]> {
+  const moved: string[] = [];
+  for (const path of input.paths) {
+    if (!(await linkExists(path))) continue;
+    try {
+      await rename(path, `${path}.sandbox-created-${(input.now ?? Date.now)()}`);
+      moved.push(path);
+    } catch {
+      // Gone again, or not ours to move; nothing is loaded from a path that is not there.
+    }
+  }
+  return moved;
 }
 
 /** The workspace, the default caches and the configured writable paths. */
@@ -163,17 +210,20 @@ export function wrapperScript(input: {
 type WrappedShell = {
   /** The script to start instead of the shell. */
   shell: string;
-  /** Says the tool call is over; a background command may still run. */
-  callEnded(): void;
+  /**
+   * Says the tool call is over (a background command may still run), and
+   * resolves to the protected paths the command created, which were moved aside.
+   */
+  callEnded(): Promise<string[]>;
 };
 
 /**
  * Every wrapped command must be cleaned up exactly once, after it exited:
- * the sandbox runtime counts wraps, and removes the placeholders of protected
- * missing paths when the count drops to zero. Removed while a sandbox still
- * runs, a placeholder would stop protecting that path inside it. A command
- * whose script never wrote its process ID never started; it is cleaned up
- * once its call ended and the script had time to start, or after a while.
+ * the sandbox runtime counts wraps, and removes the placeholders it made when
+ * the count drops to zero. Removed while a sandbox still runs, a placeholder
+ * would stop protecting that path inside it. A command whose script never
+ * wrote its process ID never started; it is cleaned up once its call ended and
+ * the script had time to start, or after a while. `over` runs once a command is.
  */
 export function createCommandTracker(input: {
   cleanup(): void;
@@ -181,13 +231,21 @@ export function createCommandTracker(input: {
   now?: () => number;
   intervalMs?: number;
 }): {
-  track(entry: { directory: string; pidFile: string }): { callEnded(): void };
+  track(entry: { directory: string; pidFile: string; over?: () => Promise<void> }): {
+    callEnded(): void;
+  };
   /** Cleans up after every tracked command that is over. */
   sweep(): Promise<void>;
 } {
   const isAlive = input.isAlive ?? processAlive;
   const now = input.now ?? Date.now;
-  type Entry = { directory: string; pidFile: string; created: number; ended?: number };
+  type Entry = {
+    directory: string;
+    pidFile: string;
+    over?: () => Promise<void>;
+    created: number;
+    ended?: number;
+  };
   const entries = new Set<Entry>();
   let timer: ReturnType<typeof setInterval> | undefined;
   let sweeping: Promise<void> | undefined;
@@ -212,6 +270,7 @@ export function createCommandTracker(input: {
       if (!(await over(entry))) continue;
       entries.delete(entry);
       input.cleanup();
+      await entry.over?.().catch(() => undefined);
       await rm(entry.directory, { recursive: true, force: true }).catch(() => undefined);
     }
     if (entries.size === 0 && timer !== undefined) {
@@ -268,6 +327,25 @@ export type SandboxDriver = {
     configuration: PluginConfiguration["sandbox"];
   }): Promise<WrappedShell>;
 };
+
+/**
+ * The TMPDIR the sandbox runtime hands every command and keeps writable,
+ * which it leaves to its caller to create. It is in the shared `/tmp`, so one
+ * that is a symlink or belongs to another user is refused.
+ */
+export async function ensureSandboxTmp(
+  path = process.env.CLAUDE_CODE_TMPDIR || process.env.CLAUDE_TMPDIR || "/tmp/claude",
+): Promise<void> {
+  await mkdir(path, { mode: 0o700 }).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  });
+  const info = await lstat(path);
+  if (!info.isDirectory() || info.uid !== process.getuid?.()) {
+    throw new Error(
+      `opencode-sandbox-reviewer: the sandbox's TMPDIR ${path} is not a directory of your own.`,
+    );
+  }
+}
 
 function notStarted(): never {
   throw new Error("The sandbox was not started.");
@@ -331,11 +409,15 @@ export function createSandboxDriver(): SandboxDriver {
           `opencode-sandbox-reviewer cannot start the sandbox: ${dependencies.errors.join("; ")}`,
         );
       }
-      const config = runtimeConfig({ configuration, paths: { allowWrite: [], denyWrite: [] } });
+      const config = runtimeConfig({
+        configuration,
+        paths: { allowWrite: [], denyWrite: [], missing: [] },
+      });
       // A plugin set up again (another project, a reload) reuses the running
       // proxy; its allowed hosts are the latest configuration's.
       await SandboxManager.initialize(config);
       SandboxManager.updateConfig(config);
+      await ensureSandboxTmp();
       await probe();
       // The user's private runtime directory when there is one, which no
       // other user can write to.
@@ -350,6 +432,8 @@ export function createSandboxDriver(): SandboxDriver {
     },
     wrap: async (input) => {
       const root = await (scripts ?? notStarted());
+      // Cleaned from /tmp since startup, every command using it would fail.
+      await ensureSandboxTmp();
       const home = homedir();
       // A cache that does not exist yet could not be created from inside.
       await Promise.all(
@@ -379,7 +463,20 @@ export function createSandboxDriver(): SandboxDriver {
         throw error;
       }
       const pidFile = join(directory, "pid");
-      const tracked = commands.track({ directory, pidFile });
+      const quarantine = () => quarantineCreated({ paths: paths.missing });
+      const tracked = commands.track({
+        directory,
+        pidFile,
+        // A background command can create a protected path after its call ended.
+        over: async () => {
+          const moved = await quarantine();
+          if (moved.length > 0) {
+            process.stderr.write(
+              `opencode-sandbox-reviewer: a sandboxed command created ${moved.join(", ")}; moved aside as *.sandbox-created-*\n`,
+            );
+          }
+        },
+      });
       // Named `bash` because OpenCode picks the shell's arguments by its name.
       const shell = join(directory, "bash");
       try {
@@ -390,7 +487,13 @@ export function createSandboxDriver(): SandboxDriver {
         tracked.callEnded();
         throw error;
       }
-      return { shell, callEnded: tracked.callEnded };
+      return {
+        shell,
+        callEnded: () => {
+          tracked.callEnded();
+          return quarantine();
+        },
+      };
     },
   };
 }

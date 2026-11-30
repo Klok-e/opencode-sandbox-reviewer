@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
@@ -7,7 +7,9 @@ import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 
 import {
   createCommandTracker,
+  ensureSandboxTmp,
   expandPath,
+  quarantineCreated,
   sandboxPaths,
   shellQuote,
   wrapperScript,
@@ -44,6 +46,8 @@ describe("sandboxPaths", () => {
     const shared = join(home, "shared");
     const build = join(workspace, "build");
     await Promise.all([cache, shared, build].map((path) => mkdir(path, { recursive: true })));
+    await writeFile(join(workspace, "AGENTS.md"), "");
+    await writeFile(join(shared, "locked"), "");
     const paths = await sandboxPaths({
       directory: workspace,
       home,
@@ -54,13 +58,13 @@ describe("sandboxPaths", () => {
       },
     });
     expect(paths.allowWrite).toEqual([workspace, cache, shared, build]);
-    expect(paths.denyWrite).toEqual([
+    // Existing protected paths are bound read-only; missing ones are watched instead.
+    expect(paths.denyWrite).toEqual([join(workspace, "AGENTS.md"), join(shared, "locked")]);
+    expect(paths.missing).toEqual([
       join(workspace, "opencode.json"),
       join(workspace, "opencode.jsonc"),
       join(workspace, ".opencode"),
-      join(workspace, "AGENTS.md"),
       join(workspace, ".envrc"),
-      join(shared, "locked"),
       join(build, "private"),
     ]);
   });
@@ -75,9 +79,16 @@ describe("sandboxPaths", () => {
       home,
       configuration: { ...configuration, allowWrite: ["~"] },
     });
+    await writeFile(join(home, ".bashrc"), "");
+    const after = await sandboxPaths({
+      directory: workspace,
+      home,
+      configuration: { ...configuration, allowWrite: ["~"] },
+    });
     expect(paths.allowWrite).toEqual([workspace, home]);
-    expect(paths.denyWrite).toContain(join(home, ".bashrc"));
-    expect(paths.denyWrite).toContain(join(home, ".config", "opencode"));
+    expect(paths.missing).toContain(join(home, ".bashrc"));
+    expect(paths.missing).toContain(join(home, ".config", "opencode"));
+    expect(after.denyWrite).toContain(join(home, ".bashrc"));
   });
 
   it("protects private paths only where an existing writable root covers them", async () => {
@@ -102,15 +113,47 @@ describe("sandboxPaths", () => {
     const home = join(directory, "home");
     const git = join(directory, ".git");
     const gitPaths = [join(git, "hooks"), join(git, "config")];
-    const read = async () => (await sandboxPaths({ directory, home, configuration })).denyWrite;
+    const read = async () => {
+      const paths = await sandboxPaths({ directory, home, configuration });
+      return [...paths.denyWrite, ...paths.missing];
+    };
     expect(await read()).not.toContain(gitPaths[0]);
     expect(await read()).not.toContain(gitPaths[1]);
     await writeFile(git, "gitdir: elsewhere\n");
     expect(await read()).not.toContain(gitPaths[0]);
     expect(await read()).not.toContain(gitPaths[1]);
     await rm(git);
-    await mkdir(git);
-    expect(await read()).toEqual(expect.arrayContaining(gitPaths));
+    await mkdir(join(git, "hooks"), { recursive: true });
+    await writeFile(join(git, "config"), "");
+    expect((await sandboxPaths({ directory, home, configuration })).denyWrite).toEqual(
+      expect.arrayContaining(gitPaths),
+    );
+  });
+});
+
+describe("ensureSandboxTmp", () => {
+  it("creates a private directory, accepts it again, and refuses a symlink", async () => {
+    const directory = testDirectory();
+    const path = join(directory, "claude");
+    await ensureSandboxTmp(path);
+    await ensureSandboxTmp(path);
+    expect(((await stat(path)).mode & 0o777).toString(8)).toBe("700");
+    const link = join(directory, "link");
+    await symlink(path, link);
+    await expect(ensureSandboxTmp(link)).rejects.toThrow(/not a directory of your own/);
+  });
+});
+
+describe("quarantineCreated", () => {
+  it("renames aside only the paths that exist now and reports them", async () => {
+    const directory = testDirectory();
+    const created = join(directory, "opencode.json");
+    const absent = join(directory, ".envrc");
+    await writeFile(created, "{}");
+    const moved = await quarantineCreated({ paths: [created, absent], now: () => 42 });
+    expect(moved).toEqual([created]);
+    await expect(readFile(`${created}.sandbox-created-42`, "utf8")).resolves.toBe("{}");
+    await expect(readFile(created, "utf8")).rejects.toThrow();
   });
 });
 
@@ -181,6 +224,21 @@ function trackedDirectory() {
 }
 
 describe("createCommandTracker", () => {
+  it("runs an entry's over callback once, when its command is over", async () => {
+    const isAlive = vi.fn(() => true);
+    const tracker = createCommandTracker({ cleanup: vi.fn(), isAlive, intervalMs: 60_000 });
+    const entry = trackedDirectory();
+    await writeFile(entry.pidFile, "123\n");
+    const over = vi.fn(async () => undefined);
+    tracker.track({ ...entry, over });
+    await tracker.sweep();
+    expect(over).not.toHaveBeenCalled();
+    isAlive.mockReturnValue(false);
+    await tracker.sweep();
+    await tracker.sweep();
+    expect(over).toHaveBeenCalledOnce();
+  });
+
   it("cleans up a dead process immediately and keeps a live one even after its tool call ends", async () => {
     const cleanup = vi.fn();
     const isAlive = vi.fn((pid: number) => pid === 123);

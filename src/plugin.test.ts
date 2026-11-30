@@ -58,7 +58,7 @@ function createContext(
 
 function fixture(input: Parameters<typeof createContext>[0] & { runGit?: RunGit } = {}) {
   const host = createContext(input);
-  const callEnded = vi.fn();
+  const callEnded = vi.fn(async (): Promise<string[]> => []);
   const wrapped = join(host.context.location.directory, "wrapper", "bash");
   const sandbox = {
     start: vi.fn<SandboxDriver["start"]>(async () => undefined),
@@ -254,8 +254,8 @@ describe("sandbox reviewer plugin", () => {
     const host = fixture();
     await host.setup();
     const ready = Promise.withResolvers<void>();
-    const firstEnded = vi.fn();
-    const secondEnded = vi.fn();
+    const firstEnded = vi.fn(async (): Promise<string[]> => []);
+    const secondEnded = vi.fn(async (): Promise<string[]> => []);
     host.sandbox.wrap.mockImplementationOnce(async () => {
       await ready.promise;
       return { shell: host.wrapped, callEnded: firstEnded };
@@ -289,6 +289,18 @@ describe("sandbox reviewer plugin", () => {
     expect(firstEnded).toHaveBeenCalledOnce();
     expect(secondEnded).toHaveBeenCalledOnce();
     expect(host.review).not.toHaveBeenCalled();
+  });
+
+  it("fails a sandboxed call that created protected files, naming them", async () => {
+    const host = fixture();
+    host.callEnded.mockResolvedValue(["/w/opencode.json"]);
+    await host.setup();
+    const call = shellCall();
+    await host.before(call);
+    await host.shellBefore({ command, cwd: host.directory, shell });
+    await expect(host.after(call)).rejects.toThrow(
+      /created protected files.*\/w\/opencode\.json.*sandbox-created/,
+    );
   });
 
   it("allows all asks for a sandboxed source call and signals its end once", async () => {

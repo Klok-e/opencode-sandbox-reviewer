@@ -84,12 +84,19 @@ tool's description, so the agent knows what fails there and how to retry.
   request before it runs. It is always reviewed, unless an OpenCode rule denies it. An approval
   covers that one call. The command's other requests are then allowed, since the reviewer judged
   the whole command.
-- **Placeholders.** A protected path that does not exist is held by an empty placeholder file
-  while a sandboxed command runs, as in Claude Code, and removed after the last running sandboxed
-  command exits. You may see them appear in the workspace; OpenCode ignores an empty
-  `opencode.json` as malformed. If OpenCode is killed mid-command, delete leftovers yourself.
+- **Protected paths that do not exist yet** are not mounted: the sandbox would hold each with a
+  `/dev/null` placeholder in the workspace while a command runs, which breaks formatters and
+  scanners that walk the workspace. Instead, when a sandboxed command ends, any of them it created
+  is renamed to `<path>.sandbox-created-<time>`, so OpenCode, git and direnv never load it, and the
+  call fails with a message naming it. A background command is checked when it exits, and only
+  logged. Until then, OpenCode could pick up a file it created, for example a new `opencode.json`.
+  A file you or a reviewed unsandboxed command create while a sandboxed command runs is renamed
+  too.
 - `.git/hooks` and `.git/config` are protected only when `.git` is a directory, so in a workspace
   that is not a repository yet, a sandboxed `git init` can create hooks.
+- srt adds its own protected list (`.vscode/`, `.idea/`, `.mcp.json`, `.gitmodules`, shell
+  start-up files, `.claude/commands`, …) relative to the OpenCode server's working directory, not
+  the command's.
 
 What is not sandboxed: commands you run yourself, OpenCode's own tools (`edit`, `write`, `read`, web
 fetches, MCP tools), and shell commands Code Mode starts. Their permission requests are reviewed
