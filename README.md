@@ -55,12 +55,12 @@ other programs' Unix sockets) and tells the agent to retry once with `unsandboxe
 failure could be the sandbox, rather than investigating or working around it. That trades a few
 more reviews for less time lost on misdiagnosed failures.
 
-| Inside the sandbox | Default                                                                                                                                                                            |
-| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Reads              | Everywhere                                                                                                                                                                         |
-| Writes             | The workspace, `TMPDIR` (`/tmp/claude`), and the caches that exist of `~/.cargo`, `~/.rustup`, `~/.cache`, `~/.npm`, `~/.local/share/pnpm`, `~/.local/share/uv`                    |
-| Protected files    | `opencode.json(c)`, `.opencode/`, `AGENTS.md`, `.envrc`, `.git/hooks`, `.git/config`, shell start-up files, plus the runtime's own list (`.vscode/`, `.mcp.json`, `.gitconfig`, …) |
-| Network            | None                                                                                                                                                                               |
+| Inside the sandbox | Default                                                                                                                                                                                                                                                   |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Reads              | Everywhere                                                                                                                                                                                                                                                |
+| Writes             | The workspace, `TMPDIR` (`/tmp/claude`), the Claude Code scratch directory `/tmp/claude-<uid>` when it is your own real directory, and the caches that exist of `~/.cargo`, `~/.rustup`, `~/.cache`, `~/.npm`, `~/.local/share/pnpm`, `~/.local/share/uv` |
+| Protected files    | `opencode.json(c)`, `.opencode/`, `AGENTS.md`, `.envrc`, `.git/hooks`, `.git/config`, shell start-up files, plus the runtime's own list (`.vscode/`, `.mcp.json`, `.gitconfig`, …)                                                                        |
+| Network            | None                                                                                                                                                                                                                                                      |
 
 ```jsonc
 {

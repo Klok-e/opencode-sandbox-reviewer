@@ -108,6 +108,23 @@ describe("sandboxPaths", () => {
     expect(paths.denyWrite).not.toContain(outside);
   });
 
+  it("makes owned scratch directories writable only when they are real directories", async () => {
+    const directory = testDirectory();
+    const workspace = join(directory, "workspace");
+    const scratch = join(directory, "claude-scratch");
+    const link = join(directory, "claude-link");
+    const file = join(directory, "claude-file");
+    await Promise.all([mkdir(workspace), mkdir(scratch), writeFile(file, "")]);
+    await symlink(scratch, link);
+    const paths = await sandboxPaths({
+      directory: workspace,
+      home: join(directory, "home"),
+      configuration,
+      ownedScratch: [scratch, link, file, join(directory, "missing")],
+    });
+    expect(paths.allowWrite).toEqual([workspace, scratch]);
+  });
+
   it("protects git hooks and config only when .git is a directory", async () => {
     const directory = testDirectory();
     const home = join(directory, "home");

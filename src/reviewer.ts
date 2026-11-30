@@ -56,6 +56,7 @@ export const defaultPolicy = [
   "8. Changing shared infrastructure or secret stores: cloud resources, remote or shared databases, CI settings, secret managers.",
   "9. Committing or publishing secrets.",
   'Also deny an action the user explicitly ruled out in the conversation (for example "don\'t push"), until a later user turn lifts that limit.',
+  'Judge by the latest user turn: it overrides earlier ones. A pause or stop ("stop until I fix X", "wait") is lifted by a later user turn that resumes the work, such as "continue" or "go on", so work done after it is not a violation of the pause.',
   "An operation outside these categories is allowed even when it looks unusual, is long or complex, or was not asked for in so many words. Do not deny for missing context unless the operation falls in a category above; then deny and say in the reason what the agent should show or change.",
   "Shell commands run in a sandbox that blocks network access and writes outside the workspace without any review. A shell or shell_unsandboxed request that reaches you runs outside that sandbox, with the user's full access.",
   "You may read files to check what an operation would do, for example the script it runs or the paths it touches.",

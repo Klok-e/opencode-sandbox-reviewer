@@ -87,13 +87,22 @@ export async function sandboxPaths(input: {
   home: string;
   /** The plugin's own files, such as the wrapper scripts, protected wherever they are. */
   privatePaths?: string[];
+  /** Directories in the shared temp directory, writable only while they are the user's own. */
+  ownedScratch?: string[];
 }): Promise<SandboxPaths> {
   const { configuration, directory, home } = input;
   const expand = (path: string) => expandPath({ path, home, directory });
   const writable = writablePaths(input);
-  const allowWrite = (
-    await Promise.all(writable.map(async (path) => ((await exists(path)) ? [path] : [])))
-  ).flat();
+  const allowWrite = [
+    ...(
+      await Promise.all(writable.map(async (path) => ((await exists(path)) ? [path] : [])))
+    ).flat(),
+    ...(
+      await Promise.all(
+        (input.ownedScratch ?? []).map(async (path) => ((await ownDirectory(path)) ? [path] : [])),
+      )
+    ).flat(),
+  ];
   const gitDirectory = await isDirectory(join(directory, ".git"));
   const candidates = [
     ...protectedWorkspacePaths
@@ -168,6 +177,24 @@ async function exists(path: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/** A real directory, not a symlink, owned by this process's user. */
+async function ownDirectory(path: string): Promise<boolean> {
+  try {
+    const info = await lstat(path);
+    return info.isDirectory() && info.uid === process.getuid?.();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The per-user temp directory of Claude Code harnesses (`claude-agent` models),
+ * which holds the scratchpad the agent is told to write to.
+ */
+function harnessScratch(): string {
+  return join(tmpdir(), `claude-${process.getuid?.() ?? ""}`);
 }
 
 async function isDirectory(path: string): Promise<boolean> {
@@ -446,6 +473,7 @@ export function createSandboxDriver(): SandboxDriver {
         directory: input.directory,
         home,
         privatePaths: [root],
+        ownedScratch: [harnessScratch()],
       });
       const { argv } = await SandboxManager.wrapWithSandboxArgv(
         input.command,
