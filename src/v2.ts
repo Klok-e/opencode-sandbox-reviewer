@@ -13,6 +13,7 @@ import {
 import type { ModelReference } from "./config.js";
 import { usesAgentReviewer, parsePluginConfiguration } from "./config.js";
 import { conversationFromMessages, readConversation } from "./conversation.js";
+import type { LivePrompt } from "./conversation.js";
 import { missingTarget, targetedPaths, toolTargets } from "./path-guard.js";
 import { sanitizeReason } from "./reviewer.js";
 import type { ReviewSessionClient } from "./reviewer.js";
@@ -22,7 +23,7 @@ import {
   parentIdentifier,
 } from "./session-root.js";
 import type { PluginDependencies } from "./shared.js";
-import { isRecord, reviewAsk, reviewForApproval, reviewToolCallOrThrow } from "./shared.js";
+import { isRecord, reviewAsk, reviewForApproval, throwUnlessAllowed } from "./shared.js";
 
 /**
  * V2 plugin API (opencode 2.x, `@opencode/plugin`): a `setup(context)` entrypoint
@@ -118,7 +119,7 @@ function unchanged(grant: {
   }
 }
 
-/** V2 separates the variant from the model ID; config retains the V1 modelID shape. */
+/** OpenCode separates the variant from the model ID; config spells it `modelID#variant`. */
 function toModelRef(model: ModelReference): { providerID: string; id: string; variant?: string } {
   const hash = model.modelID.indexOf("#");
   if (hash === -1) return { providerID: model.providerID, id: model.modelID };
@@ -198,17 +199,17 @@ export function createV2Plugin(dependencies: PluginDependencies): Plugin.Plugin 
         configuration,
         directory: context.location.directory,
       });
-      const intents = new Map<string, string>();
+      const intents = new Map<string, LivePrompt>();
       const conversation = (sessionID: string) =>
         readConversation({
           configuration: configuration.conversation,
           latest: () => intents.get(sessionID),
-          load: async () =>
+          load: async (live) =>
             conversationFromMessages({
               messages: await context.session.context({ sessionID }),
-              generation: "v2",
               sessionID,
               includeAssistant: configuration.conversation.includeAssistant,
+              ...(live === undefined ? {} : { live }),
             }),
         });
       // Subagent (child) sessions are prompted by the parent agent, not by the
@@ -251,7 +252,7 @@ export function createV2Plugin(dependencies: PluginDependencies): Plugin.Plugin 
       await context.session.hook("prompt", (event) => {
         if (reviewer.isReviewerSession({ sessionID: event.sessionID })) return;
         if (event.metadata?.synthetic || event.metadata?.ignored) return;
-        intents.set(event.sessionID, event.prompt.text);
+        intents.set(event.sessionID, { id: event.messageID, text: event.prompt.text });
         tracker.prompted(event.sessionID);
       });
 
@@ -267,7 +268,6 @@ export function createV2Plugin(dependencies: PluginDependencies): Plugin.Plugin 
       };
 
       // Opt-in only. By default a native "ask" remains a mandatory human checkpoint.
-      // V1 has no matching permission bridge and rejects the option at startup.
       const nativeGrants = new Map<
         string,
         {
@@ -292,6 +292,15 @@ export function createV2Plugin(dependencies: PluginDependencies): Plugin.Plugin 
       const pendingCalls = new Map<string, { input: unknown; expiresAt: number }>();
       const pendingCallLifetimeMs = 45_000;
 
+      /** The absolute directory a `shell` call with this input runs in. */
+      const callWorkdir = (input: unknown): string | undefined => {
+        if (!isRecord(input)) return undefined;
+        const { workdir } = input;
+        return typeof workdir === "string" && workdir.trim() !== ""
+          ? resolve(context.location.directory, workdir)
+          : context.location.directory;
+      };
+
       /** The absolute directory a pending `shell` call runs in, when known. */
       const shellWorkdir = (ask: NativeAskRequest): string | undefined => {
         if (ask.action !== "shell" || ask.source?.type !== "tool") return undefined;
@@ -302,13 +311,8 @@ export function createV2Plugin(dependencies: PluginDependencies): Plugin.Plugin 
             id: ask.source.id,
           }),
         );
-        if (call === undefined || Date.now() >= call.expiresAt || !isRecord(call.input)) {
-          return undefined;
-        }
-        const { workdir } = call.input;
-        return typeof workdir === "string" && workdir.trim() !== ""
-          ? resolve(context.location.directory, workdir)
-          : context.location.directory;
+        if (call === undefined || Date.now() >= call.expiresAt) return undefined;
+        return callWorkdir(call.input);
       };
 
       const guardsMissingPath = configuration.nonexistentPath === "deny";
@@ -350,27 +354,25 @@ export function createV2Plugin(dependencies: PluginDependencies): Plugin.Plugin 
        * relayed reason is what the requesting session reads at the denial site.
        */
       const settleAsk = async (ask: NativeAskRequest): Promise<AskSettlement | undefined> => {
-        const intent = await tracker.begin(ask.sessionID);
         const workdir = shellWorkdir(ask);
-        const outcome = await reviewAsk({
-          reviewer,
-          request: {
-            source: "permission-request",
-            sessionID: ask.sessionID,
-            action: ask.action,
-            resource: {
-              resources: ask.resources,
-              metadata: ask.metadata,
-              // Relative paths in the commands resolve against this, not the project root.
-              ...(workdir === undefined ? {} : { workdir }),
+        const { result: outcome } = await tracker.review(ask.sessionID, async (intent) =>
+          reviewAsk({
+            reviewer,
+            request: {
+              source: "permission-request",
+              sessionID: ask.sessionID,
+              action: ask.action,
+              resource: {
+                resources: ask.resources,
+                metadata: ask.metadata,
+                // Relative paths in the commands resolve against this, not the project root.
+                ...(workdir === undefined ? {} : { workdir }),
+              },
+              ...(await intent.context()),
+              model: await sessionModel(ask.sessionID),
             },
-            ...(await intent.context()),
-            model: await sessionModel(ask.sessionID),
-          },
-        });
-        // A prompt during the review replaces the intent it was reviewed
-        // against; the human prompt decides instead.
-        if (intent.changed()) return undefined;
+          }),
+        );
         if (outcome.kind === "allow") return { effect: "allow", message: outcome.verdict.reason };
         // By default a non-approval leaves the ask with the human. A run where
         // nobody can answer settles it instead: with `unapprovedAsk: "reject"`
@@ -392,7 +394,8 @@ export function createV2Plugin(dependencies: PluginDependencies): Plugin.Plugin 
       /**
        * Answers the native ask that a reviewed call raised, from the approval
        * that call already received. An ask whose grant is gone, expired, or made
-       * for a call that changed stays with the human.
+       * for a call that changed stays with the human. A prompt since the call
+       * was reviewed has the ask reviewed on its own against that prompt.
        */
       const answerNativeAsk = async (ask: NativeAskRequest): Promise<AskSettlement | undefined> => {
         if (ask.source?.type !== "tool") return undefined;
@@ -406,12 +409,12 @@ export function createV2Plugin(dependencies: PluginDependencies): Plugin.Plugin 
         // A later execute.before hook (another plugin, or core's input repair)
         // may have rewritten the call after it was reviewed; the native ask then
         // stays with a human before the tool runs.
-        if (Date.now() >= grant.expiresAt || grant.intent.changed() || !unchanged(grant)) {
+        if (Date.now() >= grant.expiresAt || !unchanged(grant)) {
           nativeGrants.delete(key);
           return undefined;
         }
 
-        if (ask.action === grant.tool) {
+        if (ask.action === grant.tool && !grant.intent.changed()) {
           // The reviewer examined this tool's input. An unrelated permission
           // action cannot inherit this grant, even with the same call ID. The
           // ask's resources are not compared with that input: a tool that
@@ -423,21 +426,28 @@ export function createV2Plugin(dependencies: PluginDependencies): Plugin.Plugin 
         // Resolve extra native asks separately using their ACTUAL resources.
         // Especially important for external_directory, where symlinks may
         // resolve outside the path visible in the reviewed tool input.
-        const decision = await reviewForApproval({
-          reviewer,
-          request: {
-            source: "permission-request",
-            sessionID: ask.sessionID,
-            action: ask.action,
-            resource: { resources: ask.resources, metadata: ask.metadata },
-            ...(await grant.intent.context()),
-            model: await sessionModel(ask.sessionID),
-          },
-        });
-        if (grant.intent.changed()) {
-          nativeGrants.delete(key);
-          return undefined;
-        }
+        const workdir =
+          ask.action === "shell" && grant.tool === "shell"
+            ? callWorkdir(grant.call.input)
+            : undefined;
+        const { result: decision } = await tracker.review(ask.sessionID, async (intent) =>
+          reviewForApproval({
+            reviewer,
+            request: {
+              source: "permission-request",
+              sessionID: ask.sessionID,
+              action: ask.action,
+              resource: {
+                resources: ask.resources,
+                metadata: ask.metadata,
+                // Relative paths in the commands resolve against this, not the project root.
+                ...(workdir === undefined ? {} : { workdir }),
+              },
+              ...(await intent.context()),
+              model: await sessionModel(ask.sessionID),
+            },
+          }),
+        );
         if (decision === undefined) {
           // Fail closed on deny, escalate or reviewer failures, without
           // surprising the user with an interactive native prompt.
@@ -541,21 +551,22 @@ export function createV2Plugin(dependencies: PluginDependencies): Plugin.Plugin 
           }
           // Taken before the review so a change made while it runs is caught.
           const reviewed = { tool: event.tool, inputDigest: inputDigest(event.input) };
-          const intent = await tracker.begin(event.sessionID);
-          await reviewToolCallOrThrow({
-            reviewer,
-            request: {
-              source: "tool-call",
-              sessionID: event.sessionID,
-              action: event.tool,
-              resource: event.input,
-              ...(await intent.context()),
-              model: await sessionModel(event.sessionID),
-            },
-          });
-          if (intent.changed()) {
-            throw new Error("User intent changed during review; human review is required.");
-          }
+          const { result: outcome, intent } = await tracker.review(
+            event.sessionID,
+            async (current) =>
+              reviewAsk({
+                reviewer,
+                request: {
+                  source: "tool-call",
+                  sessionID: event.sessionID,
+                  action: event.tool,
+                  resource: event.input,
+                  ...(await current.context()),
+                  model: await sessionModel(event.sessionID),
+                },
+              }),
+          );
+          throwUnlessAllowed(outcome);
           if (!unchanged({ ...reviewed, call: event })) {
             throw new Error("Tool call changed during review; human review is required.");
           }

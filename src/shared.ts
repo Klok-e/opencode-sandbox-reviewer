@@ -40,11 +40,7 @@ export async function reviewAsk(input: {
   }
 }
 
-/**
- * `on-ask` semantics shared by both plugin generations: only an explicit
- * `allow` verdict is acted on; `deny`, `escalate` and any reviewer failure
- * leave the human permission prompt in place.
- */
+/** Only an explicit `allow` verdict is acted on; anything else is `undefined`. */
 export async function reviewForApproval(input: {
   reviewer: Pick<Reviewer, "review">;
   request: ReviewRequest;
@@ -54,27 +50,19 @@ export async function reviewForApproval(input: {
 }
 
 /**
- * `all-tools` semantics shared by both plugin generations: the tool runs only
- * on `allow`; a reviewer failure or any other verdict is thrown so opencode
- * blocks the call and shows the reason.
+ * `all-tools` semantics: the tool runs only on `allow`; a reviewer failure or
+ * any other verdict is thrown so opencode blocks the call and shows the reason.
  */
-export async function reviewToolCallOrThrow(input: {
-  reviewer: Pick<Reviewer, "review">;
-  request: ReviewRequest;
-}): Promise<void> {
-  let decision: ReviewVerdict;
-  try {
-    decision = await input.reviewer.review(input.request);
-  } catch (error) {
+export function throwUnlessAllowed(outcome: AskOutcome): void {
+  if (outcome.kind === "allow") return;
+  if (outcome.kind === "failed") {
     throw new Error(
-      `Auto-approval reviewer failed; human review is required. ${errorMessage(error)}`,
-      { cause: error },
+      `Auto-approval reviewer failed; human review is required. ${errorMessage(outcome.error)}`,
+      { cause: outcome.error },
     );
   }
-
-  if (decision.verdict === "allow") return;
-  const outcome = decision.verdict === "deny" ? "denied" : "requires human review";
-  throw new Error(`Auto-approval reviewer ${outcome}: ${decision.reason}`);
+  const verdict = outcome.verdict.verdict === "deny" ? "denied" : "requires human review";
+  throw new Error(`Auto-approval reviewer ${verdict}: ${outcome.verdict.reason}`);
 }
 
 /** Stop waiting for `promise` after `ms`; the underlying work is not cancelled. */

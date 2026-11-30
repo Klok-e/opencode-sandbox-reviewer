@@ -122,18 +122,18 @@ type AgentConfiguration = {
 
 export type PluginConfiguration = {
   mode: ReviewerMode;
-  /** V2 all-tools: preserve native asks unless explicitly opted into AI review. */
+  /** all-tools: preserve native asks unless explicitly opted into AI review. */
   allToolsNativeAsks: "preserve" | "review";
   /**
-   * V2 on-ask: what a denied, escalated or failed review does to the ask.
+   * on-ask: what a denied, escalated or failed review does to the ask.
    * `prompt` leaves the human permission prompt in place; `reject` settles the
    * ask as a rejection and relays the reviewer's reason to the requester.
    */
   unapprovedAsk: "prompt" | "reject";
   /**
-   * V2: `deny` refuses an ask or a tool call whose every targeted path is
-   * missing without starting a reviewer session; `review` leaves it to the
-   * reviewer. Independent of `mode`.
+   * `deny` refuses an ask or a tool call whose every targeted path is missing
+   * without starting a reviewer session; `review` leaves it to the reviewer.
+   * Independent of `mode`.
    */
   nonexistentPath: "review" | "deny";
   auditLog: { enabled: boolean; includeCommand: boolean; path?: string };
@@ -986,7 +986,7 @@ function typeSafeEndpoint(baseURL: string): string {
 }
 
 /** The error for plugin options that cannot start the plugin; every such message shares one prefix. */
-export function invalidOptions(detail: string): Error {
+function invalidOptions(detail: string): Error {
   return new Error(`Invalid auto-approval plugin options: ${detail}`);
 }
 

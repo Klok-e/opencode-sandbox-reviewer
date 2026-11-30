@@ -30,23 +30,21 @@ export type ReviewVerdict = {
 };
 
 /**
- * Transport between the reviewer and an OpenCode session. Implemented once per
- * plugin API generation (V1 SDK client, V2 plugin context) so the review logic
+ * Transport between the reviewer and an OpenCode session, so the review logic
  * stays independent of how a session is created and prompted.
  */
 export type ReviewSessionClient = {
   /**
    * Creates an isolated reviewer session and returns its ID. `model` is the
-   * one the whole session must use; a transport that can only choose a model
-   * per prompt remembers it here.
+   * one the whole session must use.
    */
   create(input: { model?: ModelReference; parentID?: string }): Promise<{ sessionID: string }>;
   /** Sends the review prompt and resolves with the reviewer's final reply text. */
   prompt(input: { sessionID: string; text: string }): Promise<string>;
   /** Best-effort cancellation after a timeout or failure. */
   abort(input: { sessionID: string }): Promise<unknown>;
-  /** V2 OpenCode only: optionally remove a finished reviewer session. */
-  remove?(input: { sessionID: string }): Promise<unknown>;
+  /** Removes a finished reviewer session. */
+  remove(input: { sessionID: string }): Promise<unknown>;
 };
 
 /** A review backend: the agent session or the decision model API. */

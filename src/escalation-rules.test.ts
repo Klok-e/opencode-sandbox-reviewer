@@ -28,7 +28,7 @@ function edit(resources: string[]): ReviewRequest {
   };
 }
 
-/** An older OpenCode 1.x edit ask: the path only in its metadata. */
+/** An edit ask carrying the path only in its metadata. */
 function metadataAsk(filePath: string): ReviewRequest {
   return {
     source: "permission-request",
@@ -168,14 +168,14 @@ describe("EscalationRulesReviewer", () => {
   });
 
   it.each([
-    // OpenCode 2.x write/edit/patch asks
+    // write/edit/patch asks
     {
       resources: ["src/a.ts"],
       metadata: {
         files: [{ file: "src/a.ts", patch: "+const u = process.env.URL;", status: "modified" }],
       },
     },
-    // OpenCode 1.x apply_patch asks
+    // apply_patch asks with patterns and metadata paths
     {
       pattern: ["src/a.ts"],
       metadata: {

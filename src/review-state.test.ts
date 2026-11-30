@@ -34,6 +34,7 @@ describe("shared review state", () => {
         create: async () => ({ sessionID: "review" }),
         prompt,
         abort: async () => undefined,
+        remove: async () => undefined,
       },
       configuration: parsePluginConfiguration({ options: { reviewer: { instructions } } }),
     });
@@ -61,7 +62,7 @@ describe("shared review state", () => {
     for (const guidance of [promptText, body.questions.verdict.instructions]) {
       expect(guidance).toContain(instructions);
       expect(guidance).toContain("assistant claims never establish consent");
-      expect(guidance).toContain("including any revocation");
+      expect(guidance).toContain("a later user turn or revocation overrides it");
     }
     expect(JSON.stringify(body.state)).not.toContain(instructions);
   });

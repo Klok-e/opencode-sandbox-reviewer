@@ -172,7 +172,7 @@ describe("parsePluginConfiguration", () => {
     });
   });
 
-  it("requires explicit opt-in to review native asks in all-tools V2", () => {
+  it("requires explicit opt-in to review native asks in all-tools", () => {
     expect(
       parsePluginConfiguration({
         options: { mode: "all-tools", allToolsNativeAsks: "review" },
@@ -191,7 +191,7 @@ describe("parsePluginConfiguration", () => {
     ).toBe("preserve");
   });
 
-  it("only enables reviewer cleanup on explicit V2 OpenCode opt-in", () => {
+  it("only enables reviewer cleanup on explicit opencode runtime opt-in", () => {
     expect(
       parsePluginConfiguration({
         options: { reviewer: { agent: { cleanupSessions: true } } },

@@ -106,29 +106,46 @@ export function createIntentTracker<Context>(input: {
 }): {
   prompted(sessionID: string): void;
   begin(sessionID: string): Promise<ReviewIntent<Context>>;
+  /**
+   * Runs `review` until no prompt reached the intent's session while it ran,
+   * so the result always reflects the latest prompt: a message sent during a
+   * review is reviewed with, never handed to a human.
+   */
+  review<T>(
+    sessionID: string,
+    review: (intent: ReviewIntent<Context>) => Promise<T>,
+  ): Promise<{ result: T; intent: ReviewIntent<Context> }>;
 } {
   let sequence = 0;
   const latestPrompt = new Map<string, number>();
+  const begin = async (sessionID: string): Promise<ReviewIntent<Context>> => {
+    const start = sequence;
+    const root = await input.rootSession(sessionID);
+    // Unknown root: the review carries no intent, so only the session's own
+    // prompts restart it (a prompt in the unknown root cannot be matched).
+    const intentSession = root ?? sessionID;
+    return {
+      changed: () => (latestPrompt.get(intentSession) ?? 0) > start,
+      context: async () =>
+        root === undefined
+          ? input.conversationEnabled
+            ? { conversation: { turns: [], incomplete: true } }
+            : {}
+          : input.conversation(root),
+    };
+  };
   return {
     prompted: (sessionID) => {
       sequence += 1;
       latestPrompt.set(sessionID, sequence);
     },
-    begin: async (sessionID) => {
-      const start = sequence;
-      const root = await input.rootSession(sessionID);
-      // Unknown root: the review carries no intent, so only the session's own
-      // prompts cancel it (a prompt in the unknown root cannot be matched).
-      const intentSession = root ?? sessionID;
-      return {
-        changed: () => (latestPrompt.get(intentSession) ?? 0) > start,
-        context: async () =>
-          root === undefined
-            ? input.conversationEnabled
-              ? { conversation: { turns: [], incomplete: true } }
-              : {}
-            : input.conversation(root),
-      };
+    begin,
+    review: async (sessionID, review) => {
+      for (;;) {
+        const intent = await begin(sessionID);
+        const result = await review(intent);
+        if (!intent.changed()) return { result, intent };
+      }
     },
   };
 }

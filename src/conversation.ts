@@ -2,86 +2,171 @@ import type { PluginConfiguration } from "./config.js";
 import { isRecord, textFromParts, withTimeout } from "./shared.js";
 
 export const HISTORY_TIMEOUT_MS = 1_000;
-export const HISTORY_MESSAGE_LIMIT = 32;
 export const MAX_CONVERSATION_TURNS = 8;
 const MAX_CONVERSATION_CHARACTERS = 12_000;
 
 export type ConversationTurn = {
   role: "user" | "assistant";
   text: string;
-  /** User answer extracted from a completed assistant question tool result. */
-  source?: "question-answer";
+  /**
+   * `question-answer`: a user answer extracted from a completed question tool
+   * result. `replied-to`: the assistant text the next user turn replies to.
+   */
+  source?: "question-answer" | "replied-to";
 };
 export type ConversationContext = {
   turns: ConversationTurn[];
   /** Evidence of omission, not a guarantee of completeness when false. */
   incomplete: boolean;
-  /** V1 returned a full page; more history may exist, but is not known to exist. */
-  historyLimitReached?: boolean;
 };
 
-/** Keep whole recent turns: a text preview could hide a revocation. */
+/** A prompt captured by the prompt hook, which may not have reached the history yet. */
+export type LivePrompt = { id: string; text: string };
+
+/**
+ * Keep whole recent turns: a text preview could hide a revocation. A
+ * `replied-to` turn is kept with the user turn after it and counts toward
+ * neither limit, so it never displaces a user turn.
+ */
 export function boundedConversation(turns: ConversationTurn[]): ConversationContext {
-  const selected: ConversationTurn[] = [];
+  const kept = new Set<ConversationTurn>();
   let characters = 0;
   for (const turn of turns.toReversed()) {
+    if (turn.source === "replied-to") continue;
     if (
-      selected.length === MAX_CONVERSATION_TURNS ||
+      kept.size === MAX_CONVERSATION_TURNS ||
       characters + turn.text.length > MAX_CONVERSATION_CHARACTERS
     )
       break;
-    selected.unshift(turn);
+    kept.add(turn);
     characters += turn.text.length;
   }
+  const selected = turns.filter(
+    (turn, index) =>
+      kept.has(turn) ||
+      (turn.source === "replied-to" && kept.has(turns[index + 1] as ConversationTurn)),
+  );
   return { turns: selected, incomplete: selected.length !== turns.length };
 }
 
+/**
+ * The session history as turns. Each user turn is preceded by the assistant
+ * text it replies to, even when other assistant text is left out. A live
+ * prompt missing from the history is placed by its message ID, which orders
+ * messages by creation, so it pairs with exactly what preceded it.
+ */
 export function conversationFromMessages(input: {
   messages: unknown;
-  generation: "v1" | "v2";
   sessionID: string;
   includeAssistant: boolean;
+  live?: LivePrompt;
 }): ConversationContext {
   const messages =
     isRecord(input.messages) && "data" in input.messages ? input.messages.data : input.messages;
   if (!Array.isArray(messages)) throw new Error("Session history did not return messages.");
-  // A full V1 page is evidence of a possible page boundary, not proof of truncation.
-  const historyLimitReached = input.generation === "v1" && messages.length >= HISTORY_MESSAGE_LIMIT;
   let incomplete = false;
   const turns: ConversationTurn[] = [];
-  for (const message of messages) {
+  const replies = createReplyTracker();
+  for (const message of withLivePrompt({ messages, live: input.live })) {
     if (!isRecord(message)) continue;
-    const info = input.generation === "v1" ? message.info : message;
-    if (!isRecord(info) || (info.sessionID !== undefined && info.sessionID !== input.sessionID))
-      continue;
-    const parts = input.generation === "v1" ? message.parts : message.content;
-    if (hasCompaction({ info, parts })) {
+    if (message.sessionID !== undefined && message.sessionID !== input.sessionID) continue;
+    const parts = message.content;
+    if (hasCompaction({ message, parts })) {
       incomplete = true;
+      replies.forget();
       continue;
     }
-    const turn = humanTurn({
-      message,
-      info,
-      parts,
-      generation: input.generation,
-      includeAssistant: input.includeAssistant,
-    });
+    const turn = humanTurn({ message, parts, includeAssistant: input.includeAssistant });
+    if (turn?.role === "user") replies.answer(turns);
     if (turn) turns.push(turn);
-    const answerContext = questionTurns({ generation: input.generation, info, parts });
+    replies.said({
+      text: assistantText({ message, parts }),
+      askedQuestion: hasQuestionCall(parts),
+      included: turn,
+    });
+    const answerContext = questionTurns({ message, parts });
     turns.push(...answerContext.turns);
     incomplete ||= answerContext.incomplete;
   }
   const conversation = boundedConversation(turns);
   conversation.incomplete ||= incomplete;
-  if (historyLimitReached) conversation.historyLimitReached = true;
   return conversation;
 }
 
-function hasCompaction(input: { info: Record<string, unknown>; parts: unknown }): boolean {
+function withLivePrompt(input: { messages: unknown[]; live: LivePrompt | undefined }): unknown[] {
+  const { messages, live } = input;
+  if (live === undefined || messages.some((message) => isRecord(message) && message.id === live.id))
+    return messages;
+  const prompt = { type: "user", id: live.id, text: live.text };
+  const later = messages.findIndex(
+    (message) => isRecord(message) && typeof message.id === "string" && message.id > live.id,
+  );
+  return later === -1
+    ? [...messages, prompt]
+    : [...messages.slice(0, later), prompt, ...messages.slice(later)];
+}
+
+/** The latest assistant text not yet replied to. */
+function createReplyTracker(): {
+  said(input: {
+    text: string | undefined;
+    askedQuestion: boolean;
+    included: ConversationTurn | undefined;
+  }): void;
+  /** Puts the replied-to turn before a user turn about to be added to `turns`. */
+  answer(turns: ConversationTurn[]): void;
+  forget(): void;
+} {
+  let unanswered: { text: string; included?: ConversationTurn } | undefined;
+  return {
+    said: ({ text, askedQuestion, included }) => {
+      // A message that asked a question is answered by its question-answer
+      // turns, whatever their outcome; a later typed reply is not paired with it.
+      if (askedQuestion) unanswered = undefined;
+      else if (text === undefined) return;
+      // With assistant text included the message is already a turn; it is
+      // marked rather than repeated.
+      else unanswered = included?.role === "assistant" ? { text, included } : { text };
+    },
+    answer: (turns) => {
+      if (unanswered?.included) unanswered.included.source = "replied-to";
+      else if (unanswered)
+        turns.push({ role: "assistant", text: unanswered.text, source: "replied-to" });
+      unanswered = undefined;
+    },
+    forget: () => {
+      unanswered = undefined;
+    },
+  };
+}
+
+function hasQuestionCall(parts: unknown): boolean {
+  return (
+    Array.isArray(parts) &&
+    parts.some((part) => isRecord(part) && part.type === "tool" && part.name === "question")
+  );
+}
+
+/** The non-empty text of an assistant message the user can reply to. */
+function assistantText(input: {
+  message: Record<string, unknown>;
+  parts: unknown;
+}): string | undefined {
+  if (
+    input.message.type !== "assistant" ||
+    excludedMessage(input.message) ||
+    !Array.isArray(input.parts)
+  ) {
+    return undefined;
+  }
+  const text = textFromParts({ parts: input.parts, skipSyntheticOrIgnored: true });
+  return text.trim() ? text : undefined;
+}
+
+function hasCompaction(input: { message: Record<string, unknown>; parts: unknown }): boolean {
   return Boolean(
-    input.info.summary === true ||
-    input.info.type === "compaction" ||
-    (isRecord(input.info.metadata) && input.info.metadata.summary === true) ||
+    input.message.type === "compaction" ||
+    (isRecord(input.message.metadata) && input.message.metadata.summary === true) ||
     (Array.isArray(input.parts) &&
       input.parts.some((part) => isRecord(part) && part.type === "compaction")),
   );
@@ -96,31 +181,24 @@ function excluded(info: Record<string, unknown>): boolean {
   );
 }
 
-function excludedMessage(info: Record<string, unknown>): boolean {
-  return excluded(info) || (isRecord(info.metadata) && excluded(info.metadata));
+function excludedMessage(message: Record<string, unknown>): boolean {
+  return excluded(message) || (isRecord(message.metadata) && excluded(message.metadata));
 }
 
 function humanTurn(input: {
   message: Record<string, unknown>;
-  info: Record<string, unknown>;
   parts: unknown;
-  generation: "v1" | "v2";
   includeAssistant: boolean;
 }): ConversationTurn | undefined {
-  if (excludedMessage(input.info)) return undefined;
-  const role = input.generation === "v1" ? input.info.role : input.info.type;
-  if (role !== "user" && !(role === "assistant" && input.includeAssistant)) return undefined;
-  const text =
-    input.generation === "v2" && role === "user"
-      ? typeof input.message.text === "string"
-        ? input.message.text
-        : ""
-      : Array.isArray(input.parts)
-        ? textFromParts({ parts: input.parts, skipSyntheticOrIgnored: true })
-        : "";
-  return text.trim() || role === "user" ? { role, text } : undefined;
+  const { message } = input;
+  if (excludedMessage(message)) return undefined;
+  if (message.type === "user") {
+    return { role: "user", text: typeof message.text === "string" ? message.text : "" };
+  }
+  if (message.type !== "assistant" || !input.includeAssistant) return undefined;
+  const text = assistantText({ message, parts: input.parts });
+  return text === undefined ? undefined : { role: "assistant", text };
 }
-
 /**
  * OpenCode's question tool stores answers in state.metadata.answers.
  * Confirmed against the official question tool, question schema and client
@@ -133,11 +211,10 @@ const MAX_QUESTIONS = 8;
 const MAX_SELECTED_ANSWERS = 12;
 
 function questionTurns(input: {
-  generation: "v1" | "v2";
-  info: Record<string, unknown>;
+  message: Record<string, unknown>;
   parts: unknown;
 }): ConversationContext {
-  if (input.generation !== "v2" || input.info.type !== "assistant" || excludedMessage(input.info))
+  if (input.message.type !== "assistant" || excludedMessage(input.message))
     return { turns: [], incomplete: false };
   const answers = questionAnswers(input.parts);
   return {
@@ -150,15 +227,37 @@ function questionTurns(input: {
   };
 }
 
+type SelectedOption = { label: string; description?: string };
+
 type QuestionPair = {
   assistantAuthoredQuestion: string;
-  /** Selected labels are written by the agent; the user only clicked them. */
-  selectedAssistantOptionLabels: string[];
+  /**
+   * Selected options are written by the agent; the user only clicked them,
+   * having read the label and description, which can narrow the question.
+   */
+  selectedAssistantOptions: SelectedOption[];
   /** Values not matching any offered option are custom responses. */
   typedCustomAnswers: string[];
   /** Fallback for incomplete question inputs lacking option definitions. */
   unclassifiedAnswerValues?: string[];
 };
+
+/** Offered options by trimmed label; `undefined` when one is malformed or oversized. */
+function offeredOptions(options: unknown[]): Map<string, SelectedOption> | undefined {
+  const offered = new Map<string, SelectedOption>();
+  for (const option of options) {
+    if (!isRecord(option) || typeof option.label !== "string") continue;
+    const { description } = option;
+    if (description !== undefined && typeof description !== "string") return undefined;
+    if (description !== undefined && description.length > MAX_QUESTION_TEXT_CHARS) {
+      return undefined;
+    }
+    // Trimmed like the answers, so a padded label the user clicked still reads as a selection.
+    const label = option.label.trim();
+    offered.set(label, description?.trim() ? { label, description } : { label });
+  }
+  return offered;
+}
 
 function questionPair(question: unknown, answer: unknown): QuestionPair | undefined {
   if (
@@ -178,24 +277,25 @@ function questionPair(question: unknown, answer: unknown): QuestionPair | undefi
   if (!Array.isArray(question.options)) {
     return {
       assistantAuthoredQuestion: question.question,
-      selectedAssistantOptionLabels: [],
+      selectedAssistantOptions: [],
       typedCustomAnswers: [],
       unclassifiedAnswerValues: values,
     };
   }
-  const labels = question.options
-    .filter((option) => isRecord(option) && typeof option.label === "string")
-    // Trimmed like the answers, so a padded label the user clicked still reads as a selection.
-    .map((option: Record<string, unknown>) => (option.label as string).trim());
+  const offered = offeredOptions(question.options);
+  if (offered === undefined) return undefined;
   return {
     assistantAuthoredQuestion: question.question,
-    selectedAssistantOptionLabels: values.filter((value: string) => labels.includes(value)),
-    typedCustomAnswers: values.filter((value: string) => !labels.includes(value)),
+    selectedAssistantOptions: values.flatMap((value: string) => {
+      const option = offered.get(value);
+      return option ? [option] : [];
+    }),
+    typedCustomAnswers: values.filter((value: string) => !offered.has(value)),
   };
 }
 
 const questionAnswerPreamble =
-  "Completed OpenCode question interaction. The assistant authored each question and option label; clicking an option is NOT the user writing its label. Only typedCustomAnswers are user-written text. Selections are scoped to their paired question, never blanket permission: ";
+  "Completed OpenCode question interaction. The assistant authored each question, option label and option description; clicking an option is NOT the user writing its label. The user selected selectedAssistantOptions and typed typedCustomAnswers: ";
 
 /**
  * A question-answer turn's text with every string in its pairs passed through
@@ -276,46 +376,34 @@ function questionAnswers(parts: unknown): { turns: string[]; incomplete: boolean
   return { turns, incomplete };
 }
 
-/** No cache: re-read the host and reconcile the live prompt before every review. */
+/** No cache: re-read the host before every review. */
 export async function readConversation(input: {
-  load(): Promise<ConversationContext>;
-  latest(): string | undefined;
+  /** The history as turns, with the live prompt placed in it. */
+  load(live: LivePrompt | undefined): Promise<ConversationContext>;
+  latest(): LivePrompt | undefined;
   configuration: PluginConfiguration["conversation"];
 }): Promise<{ userIntent?: string; conversation?: ConversationContext }> {
-  // Disabled, the reviewer sees the captured prompt only, as before the option existed.
-  if (!input.configuration.enabled) {
-    const latest = input.latest();
-    return latest === undefined ? {} : { userIntent: latest };
-  }
-  let conversation: ConversationContext = { turns: [], incomplete: false };
+  const latest = input.latest();
+  // Disabled, the reviewer sees the captured prompt only.
+  if (!input.configuration.enabled) return latest === undefined ? {} : { userIntent: latest.text };
+  let conversation: ConversationContext;
   try {
     conversation = await withTimeout({
-      promise: input.load(),
+      promise: input.load(latest),
       ms: HISTORY_TIMEOUT_MS,
       message: "Session history timed out.",
     });
   } catch {
-    conversation.incomplete = true;
-  }
-  const latest = input.latest();
-  // Compare only with the last ordinary user turn. Repeated "stop" and
-  // "continue" are distinct new prompts when intervening turns exist.
-  const lastOrdinaryIndex = conversation.turns.findLastIndex(
-    (turn) => turn.role === "user" && turn.source !== "question-answer",
-  );
-  const latestInHistory =
-    latest !== undefined && conversation.turns[lastOrdinaryIndex]?.text === latest;
-  if (latest !== undefined && !latestInHistory) {
-    conversation.turns.push({ role: "user", text: latest });
+    conversation = {
+      turns: latest === undefined ? [] : [{ role: "user", text: latest.text }],
+      incomplete: true,
+    };
   }
   // userIntent is always the latest ordinary human prompt, never a question
   // created by the model or the model-authored labels the user selected.
   const userIntent =
-    latest ??
+    latest?.text ??
     conversation.turns.findLast((turn) => turn.role === "user" && turn.source !== "question-answer")
       ?.text;
-  const bounded = boundedConversation(conversation.turns);
-  bounded.incomplete ||= conversation.incomplete;
-  if (conversation.historyLimitReached) bounded.historyLimitReached = true;
-  return { userIntent, conversation: bounded };
+  return { userIntent, conversation };
 }

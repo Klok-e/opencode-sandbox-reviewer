@@ -211,7 +211,6 @@ describe("RedactingReviewer", () => {
           ],
         },
       ],
-      generation: "v2",
       sessionID: "s",
       includeAssistant: false,
     });

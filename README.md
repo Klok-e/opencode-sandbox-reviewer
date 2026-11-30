@@ -15,22 +15,15 @@ Names used by earlier versions keep working; see [deprecated names](#deprecated-
 
 ## Supported OpenCode versions
 
-The package ships both plugin API generations in one default export, so the same version works on:
-
-| OpenCode      | Plugin API                             | Config key |
-| ------------- | -------------------------------------- | ---------- |
-| 2.x           | V2 (`@opencode/plugin`, `setup()`)     | `plugins`  |
-| 1.18.29 – 1.x | V1 (`@opencode-ai/plugin`, `server()`) | `plugin`   |
-
-OpenCode releases before 1.18.29 only accept a bare function as the plugin export and cannot load
-this package; use `opencode-auto-approval-plugin@0.1.x` there.
+The plugin supports OpenCode 2.x (the `@opencode/plugin` API) and is configured under the
+`plugins` key.
 
 ## Install
 
 OpenCode installs npm plugins listed in its configuration automatically. Add the package to the
 project or global OpenCode configuration.
 
-OpenCode 2.x (`opencode.json`):
+`opencode.json`:
 
 ```jsonc
 {
@@ -39,25 +32,16 @@ OpenCode 2.x (`opencode.json`):
 }
 ```
 
-OpenCode 1.x:
-
-```jsonc
-{
-  "$schema": "https://opencode.ai/config.json",
-  "plugin": ["opencode-auto-approval-plugin"],
-}
-```
-
-For local development, build the package and place it under `.opencode/plugins/` (2.x) or
-`.opencode/plugin/` (1.x), or link the package through an npm workspace. OpenCode also loads
-TypeScript files placed directly in those directories.
+For local development, build the package and place it under `.opencode/plugins/`, or link the
+package through an npm workspace. OpenCode also loads TypeScript files placed directly in that
+directory.
 
 ## Configuration
 
 The defaults are `mode: "on-ask"`, a 30-second review timeout, the provider/model of the main
 session, and no [custom review instructions](#custom-review-instructions).
 
-OpenCode 2.x passes options through a `{ "package", "options" }` entry:
+OpenCode passes options through a `{ "package", "options" }` entry:
 
 ```jsonc
 {
@@ -76,33 +60,14 @@ OpenCode 2.x passes options through a `{ "package", "options" }` entry:
 }
 ```
 
-OpenCode 1.x uses a plugin tuple instead:
-
-```jsonc
-{
-  "$schema": "https://opencode.ai/config.json",
-  "plugin": [
-    [
-      "opencode-auto-approval-plugin",
-      {
-        "mode": "on-ask",
-        "reviewer": {
-          "timeoutMs": 30000,
-        },
-      },
-    ],
-  ],
-}
-```
-
 Set `reviewer.agent.model` to run reviews through a separately configured OpenCode provider and
 model. With the default `agent` backend the plugin never reads or manages API keys; authentication
 remains entirely in OpenCode.
 
-On OpenCode 2.x, append `#variant` to `reviewer.agent.model.modelID` to choose a model
-variant, for example `"deepseek-v4.1-flash#low"`. The reviewer session receives the base
-model ID and variant separately. Without an explicit reviewer model, the reviewer also
-inherits the originating session's variant. This syntax is not supported by the V1 reviewer.
+Append `#variant` to `reviewer.agent.model.modelID` to choose a model variant, for example
+`"deepseek-v4.1-flash#low"`. The reviewer session receives the base model ID and variant
+separately. Without an explicit reviewer model, the reviewer also inherits the originating
+session's variant.
 
 ```jsonc
 {
@@ -126,17 +91,17 @@ inherits the originating session's variant. This syntax is not supported by the 
 }
 ```
 
-### Reviewer session lifecycle (OpenCode V2)
+### Reviewer session lifecycle
 
-On V2, reviewer sessions are linked to their originating session instead of
+Reviewer sessions are linked to their originating session instead of
 cluttering the top-level session list. The reviewer transcript remains available
 by default for auditing the decision.
 
 Set `reviewer.agent.cleanupSessions: true` to delete reviewer sessions after a
 decision. Deletion is best-effort and **never delays** the verdict or timeout.
-This applies only to the OpenCode V2 agent runtime: setting it at all with the
-Claude/Codex SDK runtimes (even to `false`), or setting it to `true` on OpenCode 1.x,
-is rejected at startup, since it would have no effect there.
+This applies only to the `opencode` agent runtime: setting it at all with the
+Claude/Codex SDK runtimes (even to `false`) is rejected at startup, since it would
+have no effect there.
 
 ```json
 {
@@ -254,28 +219,28 @@ same System One API:
 }
 ```
 
-| Option                                  | Default                   | Description                                                                                                                                             |
-| --------------------------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `reviewer.backend`                      | `"agent"`                 | `"agent"`, `"chat"` or `"decision"`                                                                                                                     |
-| `reviewer.decision.provider`            | — (required)              | `"typesafe"` or `"cloudflare"`                                                                                                                          |
-| `reviewer.decision.apiKey`              | from the environment      | TypeSafe AI API key, or a Cloudflare API token with Workers AI access                                                                                   |
-| `reviewer.decision.baseURL`             | `https://api.typesafe.ai` | `typesafe` only: API origin; a bare HTTPS origin (HTTP only for loopback)                                                                               |
-| `reviewer.decision.accountId`           | from the environment      | `cloudflare` only: the 32-character account ID                                                                                                          |
-| `reviewer.decision.model`               | per provider (above)      | Model or alias; pin a version such as `jev-1.14.0` for stable behavior                                                                                  |
-| `reviewer.decision.minAllowProbability` | `0.6`                     | An `allow` answered with a lower probability becomes `escalate`                                                                                         |
-| `reviewer.decision.maxStateTokens`      | `28000`                   | Estimated size above which an operation is too large to send (1,000–60,000)                                                                             |
-| `reviewer.decision.longContext`         | off                       | `typesafe` only: `true` or `{ maxStateTokens, minAllowProbability }` to send larger operations with [long context](#long-context-typesafe)              |
-| `reviewer.decision.onOversize`          | `"escalate"`              | Too large: `"escalate"` to a human, or hand it to the `"agent"` or `"chat"` reviewer                                                                    |
-| `reviewer.agent.maxInputBytes`          | `200000`                  | The agent reviewer escalates a prompt longer than this (UTF-8 bytes) unsent rather than let the session compact it                                      |
-| `reviewer.agent.runtime`                | `"opencode"`              | Where the agent reviewer runs: `"opencode"`, `"claude-agent-sdk"` or `"codex-sdk"` ([agent runtimes](#agent-runtimes))                                  |
-| `reviewer.agent.cleanupSessions`        | `false`                   | `opencode` runtime on OpenCode 2.x only: delete each reviewer session after its decision ([session lifecycle](#reviewer-session-lifecycle-opencode-v2)) |
-| `reviewer.agent.claudeAgentSdk.path`    | —                         | `claude-agent-sdk` only: absolute path of the installed `@anthropic-ai/claude-agent-sdk` package directory                                              |
-| `reviewer.agent.codexSdk.path`          | —                         | `codex-sdk` only: absolute path of the installed `@openai/codex-sdk` package directory                                                                  |
+| Option                                  | Default                   | Description                                                                                                                                |
+| --------------------------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `reviewer.backend`                      | `"agent"`                 | `"agent"`, `"chat"` or `"decision"`                                                                                                        |
+| `reviewer.decision.provider`            | — (required)              | `"typesafe"` or `"cloudflare"`                                                                                                             |
+| `reviewer.decision.apiKey`              | from the environment      | TypeSafe AI API key, or a Cloudflare API token with Workers AI access                                                                      |
+| `reviewer.decision.baseURL`             | `https://api.typesafe.ai` | `typesafe` only: API origin; a bare HTTPS origin (HTTP only for loopback)                                                                  |
+| `reviewer.decision.accountId`           | from the environment      | `cloudflare` only: the 32-character account ID                                                                                             |
+| `reviewer.decision.model`               | per provider (above)      | Model or alias; pin a version such as `jev-1.14.0` for stable behavior                                                                     |
+| `reviewer.decision.minAllowProbability` | `0.6`                     | An `allow` answered with a lower probability becomes `escalate`                                                                            |
+| `reviewer.decision.maxStateTokens`      | `28000`                   | Estimated size above which an operation is too large to send (1,000–60,000)                                                                |
+| `reviewer.decision.longContext`         | off                       | `typesafe` only: `true` or `{ maxStateTokens, minAllowProbability }` to send larger operations with [long context](#long-context-typesafe) |
+| `reviewer.decision.onOversize`          | `"escalate"`              | Too large: `"escalate"` to a human, or hand it to the `"agent"` or `"chat"` reviewer                                                       |
+| `reviewer.agent.maxInputBytes`          | `200000`                  | The agent reviewer escalates a prompt longer than this (UTF-8 bytes) unsent rather than let the session compact it                         |
+| `reviewer.agent.runtime`                | `"opencode"`              | Where the agent reviewer runs: `"opencode"`, `"claude-agent-sdk"` or `"codex-sdk"` ([agent runtimes](#agent-runtimes))                     |
+| `reviewer.agent.cleanupSessions`        | `false`                   | `opencode` runtime only: delete each reviewer session after its decision ([session lifecycle](#reviewer-session-lifecycle))                |
+| `reviewer.agent.claudeAgentSdk.path`    | —                         | `claude-agent-sdk` only: absolute path of the installed `@anthropic-ai/claude-agent-sdk` package directory                                 |
+| `reviewer.agent.codexSdk.path`          | —                         | `codex-sdk` only: absolute path of the installed `@openai/codex-sdk` package directory                                                     |
 
 - Prefer the environment variables: `opencode.json` is often committed, and a key written there is
   shared with it. Surrounding whitespace in keys is trimmed. The plugin fails at startup when the
   provider has no key (or, for Cloudflare, no valid account ID or model name) or an invalid base
-  URL. The variables are read by the process that loads the plugin: if OpenCode 2.x's background
+  URL. The variables are read by the process that loads the plugin: if OpenCode's background
   service was already running, run `opencode service restart` after exporting them.
 - `typesafe`: the key and the base URL come from the same place. With
   `reviewer.decision.apiKey`, only `reviewer.decision.baseURL` applies
@@ -604,8 +569,9 @@ string.
   backend reads them in its prompt ahead of the operation data, and the `decision` backend
   appends them to the question's `instructions`, never to the state it judges.
 - They are guidance for an AI reviewer, not deterministic rules: the reviewer still sees the whole
-  operation and may decide otherwise. Use OpenCode's own permission rules (`permissions` on 2.x,
-  `permission` on 1.x) when a tool must always be allowed or denied. Explicit OpenCode `deny` rules still always win.
+  operation and may decide otherwise. Use OpenCode's own permission rules
+  (`permissions`) when a tool must always be allowed or denied. Explicit OpenCode `deny` rules still
+  always win.
 - Blank entries are ignored, and the joined text may be at most 4,000 characters by default. Set
   `reviewer.maxInstructionsChars` (4,000–200,000) to allow a longer policy. The instructions are
   sent, and billed, with every review, and they count toward each reviewer's size limit: the
@@ -661,8 +627,8 @@ unknown or the operation is ambiguous, and your instructions can only argue agai
 
 `reviewer.instructions` are guidance a model may still get wrong, and an injected or misled reviewer
 can answer `allow` to anything. `escalate` lists operations that always go to a human: a matching
-operation is escalated **before any reviewer sees it**, with every backend and both plugin API
-generations. In `on-ask` mode the OpenCode prompt stays; in `all-tools` mode the tool is blocked
+operation is escalated **before any reviewer sees it**, with every backend. In `on-ask` mode the
+OpenCode prompt stays; in `all-tools` mode the tool is blocked
 with the matched rule as the reason. Rules are off by default.
 
 ```jsonc
@@ -672,7 +638,7 @@ with the matched rule as the reason. Rules are off by default.
       "package": "opencode-auto-approval-plugin",
       "options": {
         "escalate": [
-          // Publishing, pushing and destroying (`shell` on OpenCode 2.x, `bash` on 1.x)
+          // Publishing, pushing and destroying
           { "action": "shell", "resource": "*git push*" },
           { "action": "shell", "resource": "*npm publish*" },
           { "action": "shell", "resource": "*rm -rf*" },
@@ -691,10 +657,9 @@ with the matched rule as the reason. Rules are off by default.
 ```
 
 - `action` is matched against the OpenCode permission action in `on-ask` mode and the tool name in
-  `all-tools` mode. The shell is `shell` on OpenCode 2.x and `bash` on 1.x; list both when one
-  configuration serves both. One permission action can cover several tools (`edit` covers `write`,
-  `apply_patch` and friends), so write path rules with `"action": "*"` when they must hold in both
-  modes.
+  `all-tools` mode; both call the shell `shell`. One permission action can cover several tools
+  (`edit` covers `write`, `apply_patch` and friends), so write path rules with `"action": "*"` when
+  they must hold in both modes.
 - `resource` is matched against string **values** — a permission request's resources, patterns
   and metadata (except the diffs, patches and previews in it) and every string in a tool input, nested
   values included —
@@ -738,8 +703,7 @@ with the matched rule as the reason. Rules are off by default.
 
 ### Audit log (opt-in)
 
-These options work with both plugin API generations and every reviewer backend. Add them to
-the plugin's `options` object (the second tuple item under `plugin` on OpenCode 1.x):
+These options work with every reviewer backend. Add them to the plugin's `options` object:
 
 ```jsonc
 {
@@ -788,68 +752,79 @@ the plugin's `options` object (the second tuple item under `plugin` on OpenCode 
 ### Bounded conversation context (opt-in)
 
 `conversation.enabled` defaults to `false`: the reviewer then sees only the latest captured prompt.
-Enabled, each review reads the current session's available history, retaining at most **8 whole turns / 12,000 characters**. Only user turns are included by
-default, so a short request such as "continue" can refer to an earlier user instruction without
-letting assistant prose establish consent. `conversation.includeAssistant: true` also sends
-assistant text as untrusted context, never as authorization. Ordinary tool output, synthetic/ignored
-parts, reviewer messages and compaction summaries are excluded.
+Enabled, each review reads the current session's available history, retaining at most **8 whole
+turns / 12,000 characters**. Each user turn is preceded by the whole assistant message it replies
+to, a `replied-to` turn that is kept with its reply and counts toward neither limit, so it never
+displaces a user turn. A prompt that has not reached the history yet is placed in it by its message
+ID, which orders messages by creation, so it pairs with exactly what preceded it. A message that
+asked a `question` is answered by its question-answer turn, never by a later typed reply. Other
+assistant text is excluded by default, so assistant prose cannot establish consent on its own.
+`conversation.includeAssistant: true` also sends the rest of the assistant text as untrusted
+context, never as authorization. Ordinary tool output, synthetic/ignored parts, reviewer messages
+and compaction summaries are excluded.
 
-On OpenCode V2 only, completed `question` tool results provide structured context from
-`state.metadata.answers` even when `includeAssistant` is false. A question and its selectable
-option labels are **authored by the agent**, not the user. Clicking an option records a choice,
-not a new user-written command or unrestricted permission. The reviewer receives the
-assistant-authored question next to the selected option labels and, separately, any custom
-answers not matching an option. For incomplete question inputs with missing option definitions,
-answer provenance remains explicitly unclassified. Each choice only applies to the action
-actually asked about; a bare "Yes" does not authorize unrelated actions. The reviewer's
-`userIntent` remains the latest ordinary user prompt, never an answer turn. Later revocations
-take priority.
+A user reply is read together with the assistant message it answers, and only a reply that accepts
+it approves anything. When that message names an action concretely and accurately (what runs or is accessed, and on which target),
+a reply accepting it, such as "approve" or "go ahead", authorizes exactly that action. It
+authorizes nothing broader: a vague or misleading message establishes no consent, and a bare "yes"
+does not cover other actions. Turn order decides: an approval overrides earlier restrictions on
+the action it names, and later user turns and revocations override the approval.
 
-Questions and answers are JSON-encoded and capped; oversized or malformed completed results
+Completed `question` tool results provide structured context from
+`state.metadata.answers`. A question, its option labels and their descriptions are **authored by
+the agent**, not the user. The reviewer receives the question next to the selected options, with
+their descriptions, and, separately, any custom answers not matching an option, which count as
+user-written text. For incomplete question inputs with missing option definitions, answer
+provenance remains explicitly unclassified. A selected answer works like a typed reply: it
+authorizes exactly the action the question concretely and accurately names, as narrowed by the
+selected option's description, and nothing broader. The reviewer's `userIntent` remains the
+latest ordinary user prompt, never an answer turn, so it can be older than the latest answer.
+
+Questions, option descriptions and answers are JSON-encoded and capped; oversized or malformed completed results
 are omitted and mark the conversation incomplete. Unfinished, cancelled and unrelated tool
 calls do not establish consent. Multiple questions and multi-select choices stay paired.
 This provides review context, **not automatic permission**, and requires
-`conversation.enabled: true`. OpenCode V1 parsing is unchanged.
+`conversation.enabled: true`.
 
-The V2 fields are supported by OpenCode's own
+These fields are supported by OpenCode's own
 [question-answer rendering](https://github.com/anomalyco/opencode/blob/726cf096396d5014c3b1845e231cc01efe0421ee/packages/tui/src/routes/session/index.tsx),
 [question answer schema](https://github.com/anomalyco/opencode/blob/726cf096396d5014c3b1845e231cc01efe0421ee/packages/schema/src/question.ts),
-and [V2 assistant tool-part type](https://github.com/anomalyco/opencode/blob/726cf096396d5014c3b1845e231cc01efe0421ee/packages/client/src/promise/generated/types.ts).
+and [assistant tool-part type](https://github.com/anomalyco/opencode/blob/726cf096396d5014c3b1845e231cc01efe0421ee/packages/client/src/promise/generated/types.ts).
 No `AGENTS.md` files are automatically loaded into the payload; configured
 `reviewer.instructions` still apply to every backend.
 
 History reads can add up to **1 second** (`HISTORY_TIMEOUT_MS`) before each review, including every
-tool call in `all-tools` mode. V1 requests at most **32 host messages** (`HISTORY_MESSAGE_LIMIT`);
-V2 reads the host's context view, which may already have been compacted. There is no history cache.
+tool call in `all-tools` mode. Reviews read the host's context view, which may already have been
+compacted. There is no history cache.
 Earlier user turns widen what the reviewer may treat as authorized — an old instruction can back an
 operation the latest prompt does not mention — which is why the context is opt-in. The timeout
 stops waiting, not necessarily the underlying host read. Failures fall back to the latest captured
 prompt and mark the context incomplete.
 
 `incomplete` records observed compaction, local clipping or a failed history read, not an assumption
-that all history is missing. A full V1 page separately sets `historyLimitReached`: older messages
-may exist but their omission is not known. Neither a false flag nor a short response guarantees
-complete host history. The latest user request/revocation takes precedence; missing authorization
-must be escalated. A new user prompt during history loading or review cancels an otherwise allowed
-result. These are model instructions plus a host-side stale-result guard, not a guarantee against
-prompt injection.
+that all history is missing. Neither a false flag nor a short response guarantees complete host
+history. The latest user request/revocation takes precedence; missing authorization must be
+escalated. A new user prompt during history loading or review discards that result and starts the
+review again with the new prompt, so a message sent mid-task never hands an ask to you. These are
+model instructions plus a host-side stale-result guard, not a guarantee against prompt injection.
 
 Subagent sessions (started by the `task` tool) are prompted by the parent agent, not by you, so
 their prompts never count as user intent. A review of an operation in a subagent session follows
 the session's `parentID` chain to the root session and uses that session's latest prompt and, when
-enabled, its conversation; a new prompt there also cancels the subagent's pending result. A
+enabled, its conversation; a new prompt there also restarts the subagent's pending review. A
 resolved chain is cached; a failed or timed-out lookup is retried on the next review. The lookup
 has its own 1-second timeout, so a review can wait up to 2 seconds with history enabled. If the
 chain cannot be read in time, the operation is reviewed without any user intent (an enabled
-conversation is marked incomplete), and only a new prompt in the subagent session itself cancels
-its pending result.
+conversation is marked incomplete), and only a new prompt in the subagent session itself restarts
+its pending review.
 
 Every backend receives the same operation data, and the retained conversation counts toward each
 backend's size limit: an operation that no longer fits is handled like any other oversized one
 (see `onOversize` above), never sent in part. The retained text goes to the selected reviewer
 provider with every review (and is billed with the decision and chat backends); it may contain
-sensitive user content. Audit redaction does not redact model input. Disabling assistant turns
-reduces this exposure but does not eliminate it.
+sensitive user or assistant content. Audit redaction does not redact model input. The assistant
+messages a user replied to are always sent; leaving `includeAssistant` off keeps the rest of the
+assistant text out, which reduces this exposure but does not eliminate it.
 
 ### Deprecated names
 
@@ -865,13 +840,13 @@ startup so that neither is silently ignored.
 | `reviewer.decisionModel` (v0.5)                  | `reviewer.decision`                               |
 | `backend: "jev"` with `reviewer.jev` (v0.3–v0.4) | `backend: "decision"` with `provider: "typesafe"` |
 
-### Native permission checks in all-tools mode (V2 opt-in)
+### Native permission checks in all-tools mode (opt-in)
 
 By default, `all-tools` reviews every tool call **and preserves all native
 OpenCode permission requests**, including mandatory human checkpoints.
 AI approval does not silently replace a configured native `ask`.
 
-OpenCode **V2 only** can opt in to letting the reviewer handle those subsequent
+You can opt in to letting the reviewer handle those subsequent
 native asks with `allToolsNativeAsks: "review"`:
 
 ```jsonc
@@ -889,8 +864,8 @@ native asks with `allToolsNativeAsks: "review"`:
 ```
 
 The default is `"preserve"`; it is deliberately **not** enabled during upgrades.
-`"review"` is rejected at startup with `mode: "on-ask"` and on OpenCode 1.x, where
-it would have no effect. Reviewers still cannot bypass an
+`"review"` is rejected at startup with `mode: "on-ask"`, where it would have no effect. Reviewers
+still cannot bypass an
 explicit native `deny`, and an AI `deny` or `escalate` always blocks the
 tool call. Native asks for the same reviewed tool call are scoped to its
 session, agent, message and invocation, automatically expire after 45 seconds,
@@ -922,23 +897,22 @@ a hard security boundary. Use only with trusted plugins and hooks. Native asks
 granted this way are not written to the [audit log](#audit-log-opt-in).
 
 This option assumes OpenCode runs `tool.execute.before` before the tool's native
-permission check, as OpenCode 2.x core does. On a host that checks first, the
+permission check, as OpenCode core does. On a host that checks first, the
 grant does not exist yet and the native ask stays with a human.
 
 ### Review modes
 
-| Mode                                                 | Reviewed operations                                           | `allow`                                              | `deny`                               | `escalate` / reviewer failure                             |
-| ---------------------------------------------------- | ------------------------------------------------------------- | ---------------------------------------------------- | ------------------------------------ | --------------------------------------------------------- |
-| `on-ask` (default)                                   | Only operations that OpenCode already decided should ask      | Approves the request once                            | Leaves the OpenCode approval pending | Leaves the OpenCode approval pending                      |
-| `all-tools`                                          | Every intercepted tool call, including OpenCode-allowed calls | Runs the tool                                        | Blocks the tool                      | Blocks the tool and reports that human review is required |
-| `all-tools` with `allToolsNativeAsks: "review"` (V2) | Every intercepted tool call, plus the native asks it raises   | Runs the tool and answers its same-action native ask | Blocks the tool                      | Blocks the tool; an extra native action is denied         |
+| Mode                                            | Reviewed operations                                           | `allow`                                              | `deny`                               | `escalate` / reviewer failure                             |
+| ----------------------------------------------- | ------------------------------------------------------------- | ---------------------------------------------------- | ------------------------------------ | --------------------------------------------------------- |
+| `on-ask` (default)                              | Only operations that OpenCode already decided should ask      | Approves the request once                            | Leaves the OpenCode approval pending | Leaves the OpenCode approval pending                      |
+| `all-tools`                                     | Every intercepted tool call, including OpenCode-allowed calls | Runs the tool                                        | Blocks the tool                      | Blocks the tool and reports that human review is required |
+| `all-tools` with `allToolsNativeAsks: "review"` | Every intercepted tool call, plus the native asks it raises   | Runs the tool and answers its same-action native ask | Blocks the tool                      | Blocks the tool; an extra native action is denied         |
 
-On OpenCode 2.x, `on-ask` (and `all-tools` with `allToolsNativeAsks: "review"`, for the native asks
+`on-ask` (and `all-tools` with `allToolsNativeAsks: "review"`, for the native asks
 of reviewed calls only) runs inside the `permission.evaluate` hook: an `allow` verdict turns the
 pending `ask` into `allow` before the permission prompt is shown, and the reviewer's reason is
-attached as the permission message. On OpenCode 1.x the plugin listens for the permission bus
-event and replies `once` through the SDK. In both cases anything other than `allow` leaves
-OpenCode's native human permission UI untouched.
+attached as the permission message. In `on-ask`, anything other than `allow` leaves OpenCode's
+native human permission UI untouched unless you [settle unapproved asks](#settling-unapproved-asks-opt-in).
 
 OpenCode's plugin API does not provide a way to create and await a new permission dialogue from
 `tool.execute.before`. Therefore, `all-tools` fails closed for an `escalate` verdict: the tool does
@@ -950,7 +924,7 @@ or chat backend escalates unless a fallback is configured (see above).
 Explicit OpenCode `deny` rules always remain in effect. The plugin is an additional review layer;
 it never turns a built-in deny into an allow.
 
-### Settling unapproved asks (V2 opt-in)
+### Settling unapproved asks (opt-in)
 
 In `on-ask`, anything other than an `allow` verdict leaves OpenCode's human permission prompt in
 place (above). A run where nobody can answer it — OpenCode inside a GitHub Actions workflow, for
@@ -973,10 +947,9 @@ A review that produced no verdict settles the same way, with the failure as its 
 transient reviewer outage cannot leave an ask pending. The reason is reviewer output: it is reduced
 to a single line, its backticks are neutralized and it is capped at 300 characters before it becomes
 the message. The default stays `prompt`: an operation the reviewer does not approve remains the
-person's decision whenever a person is there. OpenCode 1.x rejects the option at startup, because
-only the V2 `permission.evaluate` hook can settle an ask.
+person's decision whenever a person is there.
 
-### Nonexistent-path denial (V2 opt-in)
+### Nonexistent-path denial (opt-in)
 
 `nonexistentPath: "deny"` refuses a `read`, `external_directory`, `grep` or `glob` operation whose
 every targeted path is missing, without starting a reviewer session, and names the path in the
@@ -993,7 +966,7 @@ any reviewer and independently of `mode` — the permission ask is denied in bot
   malformed path), so the guard cannot deny an operation the reviewer would have judged.
 - `edit` and `write` are never guarded: a target that does not exist yet is the normal
   create-the-file flow.
-- The default stays `review`. OpenCode 1.x rejects the option at startup.
+- The default stays `review`.
 
 ```jsonc
 {
@@ -1012,7 +985,7 @@ any reviewer and independently of `mode` — the permission ask is denied in bot
 settles the ask. Every backend starts a fresh session or request per review, so a retry never nudges
 a session that already failed: an aborted, timed-out or unreadable review is retried from scratch.
 An operation too large for its backend is not retried — the fallback, where one is configured, has
-already run by then. Raising this matters most with [`unapprovedAsk: "reject"`](#settling-unapproved-asks-v2-opt-in),
+already run by then. Raising this matters most with [`unapprovedAsk: "reject"`](#settling-unapproved-asks-opt-in),
 where a transient failure would otherwise reject the operation.
 
 ```jsonc
@@ -1150,10 +1123,9 @@ Actions and the `.github/workflows/publish.yml` workflow. For each later release
 version on `main`, create its matching `v<version>` tag, and publish the GitHub Release.
 
 OpenCode publishes and distributes plugins as ordinary npm packages: users add the package name to
-the `plugins` (2.x) or `plugin` (1.x) array in `opencode.json`, and OpenCode installs it at startup.
-See the [OpenCode plugin documentation](https://opencode.ai/v2/docs/build/plugins/) and the
-[V1 migration guide](https://opencode.ai/v2/docs/build/plugins/migrate-v1/) for the loader and
-cache behavior.
+the `plugins` array in `opencode.json`, and OpenCode installs it at startup.
+See the [OpenCode plugin documentation](https://opencode.ai/v2/docs/build/plugins/) for the loader
+and cache behavior.
 
 ## License
 

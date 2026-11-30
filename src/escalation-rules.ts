@@ -113,8 +113,7 @@ const separators = /[\s"'`;|&<>(){}=]+/;
 /**
  * What a rule's resource is matched against, normalized and de-duplicated.
  * Every string value — a permission request's resources, patterns and
- * metadata (except the diffs and previews in it; older OpenCode 1.x asks
- * carry the path only as `metadata.filePath`), every string in a tool
+ * metadata (except the diffs and previews in it), every string in a tool
  * input — is matched as
  * a whole, line by line and word by word, with two exceptions for built-in
  * tools: the contents a `write`, `edit` or `multiedit` writes are skipped (a

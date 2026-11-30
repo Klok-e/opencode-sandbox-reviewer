@@ -119,30 +119,66 @@ function shellAsk(id: string) {
 
 describe("V2 plugin (opencode 2.x)", () => {
   it.each(["on-ask", "all-tools"])(
-    "cancels stale %s approval even if the new prompt text repeats",
+    "reviews a %s operation again with a prompt sent during its review, even a repeated one",
     async (mode) => {
       const { context, hooks, session } = createContext({
         options: { mode, conversation: { enabled: false } },
       });
       const { plugin, review } = createPlugin({ verdict: "allow" });
       await plugin.setup(context as never);
-      await hooks["session.prompt"]?.({ sessionID: "session-1", prompt: { text: "continue" } });
+      const prompt = (messageID: string) =>
+        hooks["session.prompt"]?.({ sessionID: "session-1", messageID, prompt: { text: "go" } });
+      await prompt("msg_1");
       review.mockImplementationOnce(async () => {
-        await hooks["session.prompt"]?.({ sessionID: "session-1", prompt: { text: "continue" } });
-        return { verdict: "allow", reason: "stale" };
+        await prompt("msg_2");
+        return { verdict: "deny", reason: "stale" };
       });
       if (mode === "on-ask") {
         const event = askEvent();
         await hooks["permission.evaluate"]?.(event);
-        expect(event.effect).toBe("ask");
+        expect(event.effect).toBe("allow");
       } else {
         await expect(
           hooks["tool.execute.before"]?.({ sessionID: "session-1", tool: "bash", input: {} }),
-        ).rejects.toThrow("User intent changed");
+        ).resolves.toBeUndefined();
       }
+      // The stale verdict is discarded, never acted on or handed to a human.
+      expect(review).toHaveBeenCalledTimes(2);
       expect(session.context).not.toHaveBeenCalled();
     },
   );
+
+  it("pairs a prompt not yet in the history with the assistant message before it", async () => {
+    const { context, hooks, session } = createContext({
+      options: { conversation: { enabled: true } },
+    });
+    session.context.mockResolvedValue([
+      { type: "user", id: "msg_1", text: "debug this" },
+      { type: "assistant", id: "msg_2", content: [{ type: "text", text: "May I read the log?" }] },
+      { type: "assistant", id: "msg_4", content: [{ type: "text", text: "Force-pushing main." }] },
+    ]);
+    const { plugin, review } = createPlugin({ verdict: "allow" });
+    await plugin.setup(context as never);
+    await hooks["session.prompt"]?.({
+      sessionID: "session-1",
+      messageID: "msg_3",
+      prompt: { text: "approve" },
+    });
+    await hooks["permission.evaluate"]?.(askEvent());
+    expect(review).toHaveBeenCalledWith(
+      expect.objectContaining({
+        userIntent: "approve",
+        conversation: {
+          turns: [
+            { role: "user", text: "debug this" },
+            { role: "assistant", text: "May I read the log?", source: "replied-to" },
+            { role: "user", text: "approve" },
+          ],
+          incomplete: false,
+        },
+      }),
+    );
+  });
 
   it("includes assistant text only with explicit opt-in and does not use synthetic prompts", async () => {
     const { context, hooks } = createContext({
@@ -319,46 +355,67 @@ describe("V2 plugin (opencode 2.x)", () => {
     );
   });
 
-  it("drops a subagent's verdict when the person prompts the root session during review", async () => {
+  it("reviews a subagent's ask again when the person prompts the root session during review", async () => {
     const { context, hooks, session } = createContext();
     session.get.mockImplementation(async (input?: { sessionID: string }) =>
       input?.sessionID === "child-session"
         ? ({ id: "child-session", parentID: "session-1" } as never)
         : { id: "session-1", model: { providerID: "openai", id: "gpt-5.6" } },
     );
-    const { plugin, review } = createPlugin({ verdict: "allow" });
+    const { plugin, review } = createPlugin({ verdict: "deny" });
     await plugin.setup(context as never);
     review.mockImplementationOnce(async () => {
-      await hooks["session.prompt"]?.({ sessionID: "session-1", prompt: { text: "stop" } });
+      await hooks["session.prompt"]?.({
+        sessionID: "session-1",
+        messageID: "msg_2",
+        prompt: { text: "stop" },
+      });
       return { verdict: "allow", reason: "stale" };
     });
 
     const event = askEvent({ sessionID: "child-session" });
     await hooks["permission.evaluate"]?.(event);
 
+    // The stale allow is discarded; the second review sees the new prompt.
     expect(event.effect).toBe("ask");
+    expect(review).toHaveBeenCalledTimes(2);
+    expect(review).toHaveBeenLastCalledWith(
+      expect.objectContaining({ sessionID: "child-session", userIntent: "stop" }),
+    );
   });
 
-  it("blocks a subagent's tool call in all-tools mode when the root session is prompted during review", async () => {
+  it("reviews a subagent's tool call again in all-tools mode when the root session is prompted during review", async () => {
     const { context, hooks, session } = createContext({ options: { mode: "all-tools" } });
     session.get.mockImplementation(async (input?: { sessionID: string }) =>
       input?.sessionID === "child-session"
         ? ({ id: "child-session", parentID: "session-1" } as never)
         : { id: "session-1", model: { providerID: "openai", id: "gpt-5.6" } },
     );
-    const { plugin, review } = createPlugin({ verdict: "allow" });
+    const { plugin, review } = createPlugin({ verdict: "deny" });
     await plugin.setup(context as never);
-    await hooks["session.prompt"]?.({ sessionID: "session-1", prompt: { text: "run the tests" } });
+    await hooks["session.prompt"]?.({
+      sessionID: "session-1",
+      messageID: "msg_1",
+      prompt: { text: "run the tests" },
+    });
     review.mockImplementationOnce(async () => {
-      await hooks["session.prompt"]?.({ sessionID: "session-1", prompt: { text: "stop" } });
+      await hooks["session.prompt"]?.({
+        sessionID: "session-1",
+        messageID: "msg_2",
+        prompt: { text: "stop" },
+      });
       return { verdict: "allow", reason: "stale" };
     });
 
     await expect(
       hooks["tool.execute.before"]?.({ sessionID: "child-session", tool: "bash", input: {} }),
-    ).rejects.toThrow("User intent changed");
-    expect(review).toHaveBeenCalledWith(
+    ).rejects.toThrow("denied");
+    expect(review).toHaveBeenNthCalledWith(
+      1,
       expect.objectContaining({ sessionID: "child-session", userIntent: "run the tests" }),
+    );
+    expect(review).toHaveBeenLastCalledWith(
+      expect.objectContaining({ sessionID: "child-session", userIntent: "stop" }),
     );
   });
 
@@ -672,7 +729,33 @@ describe("V2 plugin (opencode 2.x)", () => {
     expect(shell.effect).toBe("allow");
   });
 
-  it("revokes a child's grant when the parent user prompts again", async () => {
+  it("reviews a native shell ask with its call's working directory after a new prompt", async () => {
+    const { context, hooks } = createContext({
+      options: { mode: "all-tools", allToolsNativeAsks: "review" },
+    });
+    const { plugin, review } = createPlugin({ verdict: "allow" });
+    await plugin.setup(context as never);
+    await hooks["tool.execute.before"]?.({
+      ...shellCall("call-1"),
+      input: { command: "rm -rf build", workdir: "packages/app" },
+    });
+    await hooks["session.prompt"]?.({
+      sessionID: "session-1",
+      messageID: "msg_2",
+      prompt: { text: "only clean packages/app" },
+    });
+    const event = shellAsk("call-1");
+    await hooks["permission.evaluate"]?.(event);
+    expect(review).toHaveBeenCalledTimes(2);
+    expect(reviewedResources(review)[1]).toEqual({
+      resources: ["git push"],
+      metadata: {},
+      workdir: "/workspace/packages/app",
+    });
+    expect(event.effect).toBe("allow");
+  });
+
+  it("reviews a child's native ask on its own when the parent user prompts again", async () => {
     const { context, hooks, session } = createContext({
       options: { mode: "all-tools", allToolsNativeAsks: "review" },
     });
@@ -681,9 +764,13 @@ describe("V2 plugin (opencode 2.x)", () => {
         ? ({ id: "child", parentID: "session-1" } as never)
         : { id: "session-1", model: { providerID: "openai", id: "gpt-5.6" } },
     );
-    const { plugin } = createPlugin({ verdict: "allow" });
+    const { plugin, review } = createPlugin({ verdict: "allow" });
     await plugin.setup(context as never);
-    await hooks["session.prompt"]?.({ sessionID: "session-1", prompt: { text: "continue" } });
+    await hooks["session.prompt"]?.({
+      sessionID: "session-1",
+      messageID: "msg_1",
+      prompt: { text: "continue" },
+    });
     await hooks["tool.execute.before"]?.({
       sessionID: "child",
       agent: "explore",
@@ -692,7 +779,12 @@ describe("V2 plugin (opencode 2.x)", () => {
       tool: "shell",
       input: { command: "ls" },
     });
-    await hooks["session.prompt"]?.({ sessionID: "session-1", prompt: { text: "stop" } });
+    await hooks["session.prompt"]?.({
+      sessionID: "session-1",
+      messageID: "msg_2",
+      prompt: { text: "stop" },
+    });
+    review.mockResolvedValueOnce({ verdict: "deny", reason: "the user said stop" });
     const event = askEvent({
       sessionID: "child",
       agent: "explore",
@@ -700,7 +792,11 @@ describe("V2 plugin (opencode 2.x)", () => {
       source: { type: "tool", messageID: "msg-1", id: "call-1" },
     });
     await hooks["permission.evaluate"]?.(event);
-    expect(event.effect).toBe("ask");
+    // The grant predates "stop", so the ask is reviewed against it rather than inheriting the grant.
+    expect(review).toHaveBeenLastCalledWith(
+      expect.objectContaining({ source: "permission-request", userIntent: "stop" }),
+    );
+    expect(event.effect).toBe("deny");
   });
 
   it("expires abandoned native grants after 45 seconds", async () => {
