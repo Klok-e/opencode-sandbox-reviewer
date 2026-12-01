@@ -106,6 +106,47 @@ What is not sandboxed: commands you run yourself, OpenCode's own tools (`edit`, 
 fetches, MCP tools), and shell commands Code Mode starts. Their permission requests are reviewed
 instead.
 
+### Project settings
+
+A project can widen its own sandbox with `.opencode/sandbox-reviewer.jsonc`:
+
+```jsonc
+{
+  "sandbox": {
+    "allowWrite": ["~/.gradle"],
+    "denyWrite": ["fixtures/golden"],
+    "allowedDomains": ["crates.io", "static.crates.io"],
+  },
+}
+```
+
+- The file is read only for a project in or under a directory in the global option
+  `trustedProjects` (`["~/work", "/srv/repo"]`). A worktree elsewhere needs its own entry. As with
+  Codex's trusted projects, a repository you trust this way decides how far its sandbox widens.
+- It may hold only these three lists; paths expand as the global ones do, relative to the project.
+  They are added to the global lists, so a project cannot drop your global `denyWrite`.
+- The project's `allowedDomains` apply to that project's commands only: each command gets its own
+  allow list in the sandbox's proxy, under a random ID, removed when the command ends.
+- It is read once at startup; changes take effect after a restart.
+- An untrusted, unreadable or invalid file is ignored and the global settings apply. The reason
+  goes to the server log and into the shell tool's description, so the agent tells you.
+- The shell tool's description lists the project's extra writable paths and hosts.
+- The reviewer stays on in every project, and `unsandboxed` stays available.
+
+### Edits to protected files
+
+Shell commands cannot write the protected workspace files, but OpenCode's file tools write the
+workspace without asking. A tool call that names `opencode.json(c)`, `.opencode/`, `AGENTS.md`,
+`.envrc`, `.git/hooks` or `.git/config` of the workspace therefore raises a `protected_edit`
+permission request first, with the whole tool input. That covers every tool except the readers
+(`read`, `grep`, `glob`, `list`, `lsp`), through a `path`, `filePath`, `file_path`, `filename`,
+`target` or `destination` argument or a patch's file headers. A tool that names its file any other
+way is not caught. The request is always reviewed unless an OpenCode rule denies it. The reviewer
+allows a change you asked for and denies one that widens the agent's own permissions, sandbox or
+plugins on its own initiative. An input too large for a review fails it, which denies the edit.
+Paths are matched after following symlinks, the protected paths' own included, as far as they
+exist.
+
 ## The reviewer
 
 Codex reviews in its `read-only` sandbox without network access or web search, with
@@ -210,6 +251,7 @@ conversation are never written. The file is opened without following symlinks an
 | `sandbox.allowWrite`            | `[]`                                 |
 | `sandbox.denyWrite`             | `[]`                                 |
 | `sandbox.allowedDomains`        | `[]`                                 |
+| `trustedProjects`               | `[]`                                 |
 
 Unknown options are rejected, so a misspelled one fails at startup instead of being ignored.
 

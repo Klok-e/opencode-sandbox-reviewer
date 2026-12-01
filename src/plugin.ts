@@ -1,3 +1,4 @@
+import { homedir } from "node:os";
 import { resolve } from "node:path";
 
 import type { Plugin } from "@opencode/plugin";
@@ -9,8 +10,10 @@ import {
   toolCallsFromMessages,
 } from "./conversation.js";
 import type { LivePrompt, ToolCallContext } from "./conversation.js";
+import { protectedEditAction, protectedTargets, writtenPaths } from "./edit-guard.js";
 import { discardsWork, gitStatus, type RunGit } from "./git-status.js";
 import { missingTarget, targetedPaths } from "./path-guard.js";
+import { loadProjectConfiguration, type ProjectConfiguration } from "./project-config.js";
 import { sanitizeReason } from "./reviewer.js";
 import type { SandboxDriver } from "./sandbox.js";
 import {
@@ -41,9 +44,13 @@ function quotedReason(input: string): string {
  */
 function rejectedAskMessage(input: { action: string; reason: string }): string {
   const message = `The reviewer rejected this "${input.action}" permission request: ${quotedReason(input.reason)}`;
-  return input.action === unsandboxedAction
-    ? `${message} The command can still run in the sandbox, without unsandboxed.`
-    : message;
+  if (input.action === unsandboxedAction) {
+    return `${message} The command can still run in the sandbox, without unsandboxed.`;
+  }
+  if (input.action === protectedEditAction) {
+    return `${message} The file configures the agent's permissions or what runs automatically; ask the user to make or authorize this change.`;
+  }
+  return message;
 }
 
 /** The message a rejected ask carries when the review produced no verdict. */
@@ -65,18 +72,30 @@ function protectedCreatedMessage(paths: readonly string[]): string {
 const unsandboxedDescription =
   "Run the command outside the sandbox. Only for a command that is needed and failed because of the sandbox: a write outside the writable paths, a protected file, or a network request. The request is reviewed; a denial says why.";
 
-function sandboxDescription(input: { directory: string; allowedDomains: string[] }): string {
+function sandboxDescription(input: {
+  directory: string;
+  allowedDomains: string[];
+  project: ProjectConfiguration;
+}): string {
+  const domains = [...new Set([...input.allowedDomains, ...input.project.sandbox.allowedDomains])];
   const hosts =
-    input.allowedDomains.length === 0
+    domains.length === 0
       ? "Network access is blocked."
-      : `Network access is limited to ${input.allowedDomains.join(", ")}.`;
+      : `Network access is limited to ${domains.join(", ")}.`;
+  const { allowWrite } = input.project.sandbox;
   return [
     `Commands run in a sandbox. They can read everything, but write only inside the workspace (${input.directory}), the directory in TMPDIR, a Claude Code scratchpad under /tmp/claude-<uid>, and the package caches (~/.cargo, ~/.rustup, ~/.cache, ~/.npm, pnpm and uv).`,
+    ...(allowWrite.length === 0
+      ? []
+      : [`This project's sandbox settings also make writable: ${allowWrite.join(", ")}.`]),
     "Some files stay read-only even there: opencode.json(c), .opencode/, AGENTS.md, .envrc and .git/hooks and .git/config, and a command that creates one of them fails.",
     "Everything else is read-only, including the rest of the home directory and the runtime directory in XDG_RUNTIME_DIR (/run/user/<uid>), where tools such as pnpm, gpg or docker keep locks and sockets; connecting to Unix sockets of other programs is blocked too.",
     hosts,
     'When a needed command fails because of the sandbox ("Read-only file system" or "Permission denied" on such a path, a lock or socket error, or a network error), run it again with unsandboxed: true.',
     "If a failure could be the sandbox and the cause is unclear, retry once with unsandboxed: true before investigating it further; do not work around the sandbox by moving files or changing tool settings.",
+    ...(input.project.warning === undefined
+      ? []
+      : [`Tell the user, once: ${input.project.warning}`]),
   ].join(" ");
 }
 
@@ -144,7 +163,7 @@ type Ask = {
 };
 
 export function createPlugin(
-  dependencies: PluginDependencies & { sandbox: SandboxDriver; runGit?: RunGit },
+  dependencies: PluginDependencies & { sandbox: SandboxDriver; runGit?: RunGit; home?: string },
 ): Plugin.Plugin {
   return {
     id: pluginID,
@@ -154,6 +173,19 @@ export function createPlugin(
       const { sandbox } = dependencies;
       // Refusing to load leaves the user's own permission rules in charge.
       await sandbox.start({ configuration: configuration.sandbox });
+      const project = await loadProjectConfiguration({
+        directory,
+        home: dependencies.home ?? homedir(),
+        trustedProjects: configuration.trustedProjects,
+        checkDomains: (domains) => sandbox.checkDomains(domains),
+      });
+      if (project.warning !== undefined) process.stderr.write(`${pluginID}: ${project.warning}\n`);
+      // The project's hosts are not here: they apply to this project's commands only.
+      const sandboxConfiguration = {
+        ...configuration.sandbox,
+        allowWrite: [...configuration.sandbox.allowWrite, ...project.sandbox.allowWrite],
+        denyWrite: [...configuration.sandbox.denyWrite, ...project.sandbox.denyWrite],
+      };
       const reviewer = dependencies.createReviewer({ configuration, directory });
 
       const intents = new Map<string, LivePrompt>();
@@ -208,6 +240,7 @@ export function createPlugin(
           tool.description = `${tool.description} ${sandboxDescription({
             directory,
             allowedDomains: configuration.sandbox.allowedDomains,
+            project,
           })}`;
         });
       });
@@ -268,8 +301,9 @@ export function createPlugin(
       const guardsMissingPath = configuration.nonexistentPath === "deny";
 
       await context.permission.hook("evaluate", async (event) => {
-        // A request to leave the sandbox is always reviewed unless a rule denies it.
-        if (event.action === unsandboxedAction) {
+        // A request to leave the sandbox, or to edit a protected file, is
+        // always reviewed unless a rule denies it.
+        if (event.action === unsandboxedAction || event.action === protectedEditAction) {
           if (event.effect === "deny") return;
           Object.assign(event, await settleAsk(event));
           return;
@@ -312,7 +346,27 @@ export function createPlugin(
         for (const [key, call] of calls) {
           if (now >= call.expiresAt) calls.delete(key);
         }
-        if (event.tool !== "shell" || !isRecord(event.input)) return;
+        if (event.tool !== "shell") {
+          // File tools write the workspace without asking, and a protected
+          // file there changes what runs outside the sandbox.
+          const targets = await protectedTargets({
+            directory,
+            paths: writtenPaths({ tool: event.tool, input: event.input }),
+          });
+          if (targets.length === 0) return;
+          await context.permission.assert({
+            sessionID: event.sessionID,
+            agent: event.agent,
+            action: protectedEditAction,
+            resources: targets,
+            // Whole: a change past a cut would go unreviewed. One too large
+            // for a review fails it, which denies the edit.
+            metadata: { tool: event.tool, input: event.input },
+            source: { type: "tool", messageID: event.messageID, id: event.id },
+          });
+          return;
+        }
+        if (!isRecord(event.input)) return;
         const { command, workdir, unsandboxed } = event.input;
         if (typeof command !== "string") return;
         const key = callKey(event);
@@ -368,7 +422,8 @@ export function createPlugin(
           cwd,
           shell: event.shell,
           directory,
-          configuration: configuration.sandbox,
+          configuration: sandboxConfiguration,
+          commandDomains: project.sandbox.allowedDomains,
         });
         event.shell = wrapped.shell;
         call.callEnded = wrapped.callEnded;

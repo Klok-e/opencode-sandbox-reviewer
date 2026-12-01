@@ -69,6 +69,26 @@ describe("sandboxPaths", () => {
     ]);
   });
 
+  it("drops a writable path inside a denied one", async () => {
+    const directory = testDirectory();
+    const home = join(directory, "fake-home");
+    const workspace = join(directory, "workspace");
+    const output = join(home, "private", "output");
+    const scratch = join(home, "private", "scratch");
+    await Promise.all([workspace, output, scratch].map((path) => mkdir(path, { recursive: true })));
+    const paths = await sandboxPaths({
+      directory: workspace,
+      home,
+      configuration: {
+        allowWrite: ["~/private/output"],
+        denyWrite: ["~/private"],
+        allowedDomains: [],
+      },
+      ownedScratch: [scratch],
+    });
+    expect(paths.allowWrite).toEqual([workspace]);
+  });
+
   it("protects home startup files when home itself is writable", async () => {
     const directory = testDirectory();
     const home = join(directory, "home");

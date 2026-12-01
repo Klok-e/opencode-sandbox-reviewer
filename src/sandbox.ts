@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { rmSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
@@ -25,7 +26,7 @@ const defaultWritableCaches = [
  * sandbox, relative to the workspace. A sandboxed command could otherwise grant
  * itself permissions, add a plugin or plant a git hook.
  */
-const protectedWorkspacePaths = [
+export const protectedWorkspacePaths = [
   "opencode.json",
   "opencode.jsonc",
   ".opencode",
@@ -59,7 +60,7 @@ export function expandPath(input: { path: string; home: string; directory: strin
   return isAbsolute(input.path) ? resolve(input.path) : resolve(input.directory, input.path);
 }
 
-function within(input: { path: string; root: string }): boolean {
+export function within(input: { path: string; root: string }): boolean {
   const rest = relative(input.root, input.path);
   return rest === "" || (rest !== ".." && !rest.startsWith(`..${sep}`) && !isAbsolute(rest));
 }
@@ -92,6 +93,7 @@ export async function sandboxPaths(input: {
 }): Promise<SandboxPaths> {
   const { configuration, directory, home } = input;
   const expand = (path: string) => expandPath({ path, home, directory });
+  const configuredDeny = configuration.denyWrite.map(expand);
   const writable = writablePaths(input);
   const allowWrite = [
     ...(
@@ -99,7 +101,9 @@ export async function sandboxPaths(input: {
     ).flat(),
     ...(
       await Promise.all(
-        (input.ownedScratch ?? []).map(async (path) => ((await ownDirectory(path)) ? [path] : [])),
+        notDenied({ paths: input.ownedScratch ?? [], deny: configuredDeny }).map(async (path) =>
+          (await ownDirectory(path)) ? [path] : [],
+        ),
       )
     ).flat(),
   ];
@@ -109,7 +113,7 @@ export async function sandboxPaths(input: {
       .filter((path) => gitDirectory || path.split(sep)[0] !== ".git")
       .map((path) => join(directory, path)),
     ...protectedHomePaths.map((path) => join(home, path)),
-    ...configuration.denyWrite.map(expand),
+    ...configuredDeny,
     ...(input.privatePaths ?? []),
   ];
   const covered = [
@@ -156,18 +160,30 @@ export async function quarantineCreated(input: {
   return moved;
 }
 
-/** The workspace, the default caches and the configured writable paths. */
+/**
+ * The workspace, the default caches and the configured writable paths, less
+ * those inside a configured `denyWrite` path.
+ */
 function writablePaths(input: {
   configuration: PluginConfiguration["sandbox"];
   directory: string;
   home: string;
 }): string[] {
   const { configuration, directory, home } = input;
-  return [
-    directory,
-    ...defaultWritableCaches.map((path) => join(home, path)),
-    ...configuration.allowWrite.map((path) => expandPath({ path, home, directory })),
-  ];
+  const expand = (path: string) => expandPath({ path, home, directory });
+  return notDenied({
+    paths: [
+      directory,
+      ...defaultWritableCaches.map((path) => join(home, path)),
+      ...configuration.allowWrite.map(expand),
+    ],
+    deny: configuration.denyWrite.map(expand),
+  });
+}
+
+/** A writable path under a denied one would be bound writable over it, so it is dropped. */
+function notDenied(input: { paths: readonly string[]; deny: readonly string[] }): string[] {
+  return input.paths.filter((path) => !input.deny.some((root) => within({ path, root })));
 }
 
 async function exists(path: string): Promise<boolean> {
@@ -346,14 +362,23 @@ function processAlive(pid: number): boolean {
 /** What the plugin needs from the sandbox, so tests can stand in for it. */
 export type SandboxDriver = {
   start(input: { configuration: PluginConfiguration["sandbox"] }): Promise<void>;
+  /** Throws, with the reason, for a per-command network entry the sandbox would refuse. */
+  checkDomains(domains: string[]): void;
   wrap(input: {
     command: string;
     cwd: string;
     shell: string;
     directory: string;
     configuration: PluginConfiguration["sandbox"];
+    /** Hosts this command alone may reach, on top of the configured ones. */
+    commandDomains: string[];
   }): Promise<WrappedShell>;
 };
+
+/** An unguessable proxy username: the only thing binding a connection to a per-command list. */
+function networkListID(): string {
+  return randomBytes(16).toString("base64url");
+}
 
 /**
  * The TMPDIR the sandbox runtime hands every command and keeps writable,
@@ -363,14 +388,21 @@ export type SandboxDriver = {
 export async function ensureSandboxTmp(
   path = process.env.CLAUDE_CODE_TMPDIR || process.env.CLAUDE_TMPDIR || "/tmp/claude",
 ): Promise<void> {
+  await ensurePrivateDirectory(path);
+}
+
+/**
+ * Creates `path` with mode 0700, or accepts it when it is already a real
+ * directory of the user's own. The mode of an existing one is not checked:
+ * a `/tmp/claude` another tool created may be readable by others.
+ */
+async function ensurePrivateDirectory(path: string): Promise<void> {
   await mkdir(path, { mode: 0o700 }).catch((error: unknown) => {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
   });
   const info = await lstat(path);
   if (!info.isDirectory() || info.uid !== process.getuid?.()) {
-    throw new Error(
-      `opencode-sandbox-reviewer: the sandbox's TMPDIR ${path} is not a directory of your own.`,
-    );
+    throw new Error(`opencode-sandbox-reviewer: ${path} is not a directory of your own.`);
   }
 }
 
@@ -406,11 +438,12 @@ async function probe(): Promise<void> {
 function runtimeConfig(input: {
   configuration: PluginConfiguration["sandbox"];
   paths: SandboxPaths;
+  denyRead?: string[];
 }): SandboxRuntimeConfig {
   return {
     network: { allowedDomains: [...input.configuration.allowedDomains], deniedDomains: [] },
     filesystem: {
-      denyRead: [],
+      denyRead: input.denyRead ?? [],
       allowWrite: input.paths.allowWrite,
       denyWrite: input.paths.denyWrite,
     },
@@ -448,14 +481,24 @@ export function createSandboxDriver(): SandboxDriver {
       await probe();
       // The user's private runtime directory when there is one, which no
       // other user can write to.
+      // One per process, whatever creates the driver: every wrap hides it
+      // from its command, and it holds every command's network list ID, so
+      // a second driver (another instance, a reload) must use the same one.
       if (scripts === undefined) {
-        scripts = mkdtemp(
-          join(process.env.XDG_RUNTIME_DIR || tmpdir(), "opencode-sandbox-reviewer-"),
+        const root = join(
+          process.env.XDG_RUNTIME_DIR || tmpdir(),
+          `opencode-sandbox-reviewer-${process.pid}`,
         );
-        const root = await scripts;
+        scripts = ensurePrivateDirectory(root).then(() => root);
+        await scripts;
         process.once("exit", () => rmSync(root, { recursive: true, force: true }));
       }
       await scripts;
+    },
+    checkDomains: (domains) => {
+      const id = networkListID();
+      SandboxManager.registerCommandNetworkLists(id, { allowedDomains: domains });
+      SandboxManager.unregisterCommandNetworkLists(id);
     },
     wrap: async (input) => {
       const root = await (scripts ?? notStarted());
@@ -475,17 +518,28 @@ export function createSandboxDriver(): SandboxDriver {
         privatePaths: [root],
         ownedScratch: [harnessScratch()],
       });
+      const networkID = input.commandDomains.length > 0 ? networkListID() : undefined;
       const { argv } = await SandboxManager.wrapWithSandboxArgv(
         input.command,
         input.shell,
-        { filesystem: runtimeConfig({ configuration: input.configuration, paths }).filesystem },
+        {
+          // Other commands' wrappers hold their network list IDs.
+          filesystem: runtimeConfig({ configuration: input.configuration, paths, denyRead: [root] })
+            .filesystem,
+        },
         undefined,
         input.cwd,
+        networkID === undefined ? undefined : { commandId: networkID },
       );
       // From here on the wrap counts, so it must reach the tracker.
       let directory: string;
       try {
         directory = await mkdtemp(join(root, "call-"));
+        if (networkID !== undefined) {
+          SandboxManager.registerCommandNetworkLists(networkID, {
+            allowedDomains: input.commandDomains,
+          });
+        }
       } catch (error) {
         SandboxManager.cleanupAfterCommand();
         throw error;
@@ -497,6 +551,7 @@ export function createSandboxDriver(): SandboxDriver {
         pidFile,
         // A background command can create a protected path after its call ended.
         over: async () => {
+          if (networkID !== undefined) SandboxManager.unregisterCommandNetworkLists(networkID);
           const moved = await quarantine();
           if (moved.length > 0) {
             process.stderr.write(

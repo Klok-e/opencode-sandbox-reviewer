@@ -18,6 +18,7 @@ describe("parsePluginConfiguration", () => {
         redact: { enabled: true, patterns: [] },
       },
       sandbox: { allowWrite: [], denyWrite: [], allowedDomains: [] },
+      trustedProjects: [],
     });
   });
 
@@ -44,6 +45,7 @@ describe("parsePluginConfiguration", () => {
         denyWrite: ["settings.json"],
         allowedDomains: ["example.org"],
       },
+      trustedProjects: ["~", "~/work", "/srv/repo"],
     };
     expect(parsePluginConfiguration({ options })).toEqual({
       ...options,
@@ -96,6 +98,10 @@ describe("parsePluginConfiguration", () => {
     ["allowWrite", { sandbox: { allowWrite: "cache" } }],
     ["denyWrite", { sandbox: { denyWrite: [""] } }],
     ["allowedDomains", { sandbox: { allowedDomains: Array<string>(201).fill("example.org") } }],
+    ...["relative", "~user", ""].map<[string, unknown]>((path) => [
+      "trustedProjects",
+      { trustedProjects: [path] },
+    ]),
   ])("rejects invalid %s", (field, options) => {
     expect(() => parsePluginConfiguration({ options })).toThrow(`"${field.split(".").at(-1)}"`);
   });

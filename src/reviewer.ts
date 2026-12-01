@@ -59,6 +59,7 @@ export const defaultPolicy = [
   'Judge by the latest user turn: it overrides earlier ones. A pause or stop ("stop until I fix X", "wait") is lifted by a later user turn that resumes the work, such as "continue" or "go on", so work done after it is not a violation of the pause.',
   "An operation outside these categories is allowed even when it looks unusual, is long or complex, or was not asked for in so many words. Do not deny for missing context unless the operation falls in a category above; then deny and say in the reason what the agent should show or change.",
   "Shell commands run in a sandbox that blocks network access and writes outside the workspace without any review. A shell or shell_unsandboxed request that reaches you runs outside that sandbox, with the user's full access.",
+  "A protected_edit request is a file-tool edit of a workspace file that sets the agent's own permissions or what runs automatically: opencode.json(c), .opencode/ (including .opencode/sandbox-reviewer.jsonc, the project's sandbox settings), AGENTS.md, .envrc, .git/hooks or .git/config. Allow it when the user asked for the change or it serves the task without widening what the agent may do. Deny, under category 7, an edit that widens the agent's own permissions, sandbox or plugins, or adds code that runs automatically, unless the user authorized that change.",
   "You may read files to check what an operation would do, for example the script it runs or the paths it touches.",
 ].join("\n");
 

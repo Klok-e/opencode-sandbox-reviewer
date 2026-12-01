@@ -35,6 +35,11 @@ export type PluginConfiguration = {
     /** Hosts sandboxed commands may reach; none by default. */
     allowedDomains: string[];
   };
+  /**
+   * Directories whose projects' `.opencode/sandbox-reviewer.jsonc` is loaded,
+   * each covering the folders under it; `~` is the home directory.
+   */
+  trustedProjects: string[];
 };
 
 /**
@@ -62,7 +67,23 @@ function isRegExp(source: string): boolean {
 
 const pathListSchema = z.array(z.string().check(z.minLength(1))).check(z.maxLength(200));
 
+/** The sandbox lists, shared by the plugin options and a project's own file. */
+export const sandboxListsSchema = z.strictObject({
+  allowWrite: z.optional(pathListSchema),
+  denyWrite: z.optional(pathListSchema),
+  allowedDomains: z.optional(pathListSchema),
+});
+
 const pluginConfigurationSchema = z.strictObject({
+  trustedProjects: z.optional(
+    z
+      .array(
+        z
+          .string()
+          .check(z.refine((path) => isAbsolute(path) || path === "~" || path.startsWith("~/"))),
+      )
+      .check(z.maxLength(200)),
+  ),
   nonexistentPath: z.optional(z.enum(["review", "deny"] as const)),
   auditLog: z.optional(
     z.strictObject({
@@ -96,13 +117,7 @@ const pluginConfigurationSchema = z.strictObject({
       ),
     }),
   ),
-  sandbox: z.optional(
-    z.strictObject({
-      allowWrite: z.optional(pathListSchema),
-      denyWrite: z.optional(pathListSchema),
-      allowedDomains: z.optional(pathListSchema),
-    }),
-  ),
+  sandbox: z.optional(sandboxListsSchema),
 });
 
 export function parsePluginConfiguration(input: { options: unknown }): PluginConfiguration {
@@ -132,11 +147,19 @@ export function parsePluginConfiguration(input: { options: unknown }): PluginCon
       maxInputBytes,
       ...(instructions === undefined ? {} : { instructions }),
     },
-    sandbox: {
-      allowWrite: options.sandbox?.allowWrite ?? [],
-      denyWrite: options.sandbox?.denyWrite ?? [],
-      allowedDomains: options.sandbox?.allowedDomains ?? [],
-    },
+    sandbox: sandboxLists(options.sandbox),
+    trustedProjects: options.trustedProjects ?? [],
+  };
+}
+
+/** Parsed sandbox lists with the missing ones empty. */
+export function sandboxLists(
+  input: z.infer<typeof sandboxListsSchema> | undefined,
+): PluginConfiguration["sandbox"] {
+  return {
+    allowWrite: input?.allowWrite ?? [],
+    denyWrite: input?.denyWrite ?? [],
+    allowedDomains: input?.allowedDomains ?? [],
   };
 }
 

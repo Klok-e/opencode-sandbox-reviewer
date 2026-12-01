@@ -1,8 +1,9 @@
-import { rmSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 
+import { protectedEditAction } from "./edit-guard.js";
 import type { RunGit } from "./git-status.js";
 import { createPlugin, unsandboxedAction } from "./plugin.js";
 import type { Reviewer } from "./reviewer.js";
@@ -56,12 +57,15 @@ function createContext(
   return { context, emit, tool, fields, field, annotate, mapFields, load, assert };
 }
 
-function fixture(input: Parameters<typeof createContext>[0] & { runGit?: RunGit } = {}) {
+function fixture(
+  input: Parameters<typeof createContext>[0] & { runGit?: RunGit; home?: string } = {},
+) {
   const host = createContext(input);
   const callEnded = vi.fn(async (): Promise<string[]> => []);
   const wrapped = join(host.context.location.directory, "wrapper", "bash");
   const sandbox = {
     start: vi.fn<SandboxDriver["start"]>(async () => undefined),
+    checkDomains: vi.fn<SandboxDriver["checkDomains"]>(),
     wrap: vi.fn<SandboxDriver["wrap"]>(async () => ({ shell: wrapped, callEnded })),
   };
   const review = vi.fn<Reviewer["review"]>(async () => ({ verdict: "allow", reason: "reviewed" }));
@@ -70,6 +74,7 @@ function fixture(input: Parameters<typeof createContext>[0] & { runGit?: RunGit 
     createReviewer,
     sandbox,
     ...(input.runGit === undefined ? {} : { runGit: input.runGit }),
+    ...(input.home === undefined ? {} : { home: input.home }),
   });
   return {
     ...host,
@@ -186,8 +191,128 @@ describe("sandbox reviewer plugin", () => {
       shell,
       directory: host.directory,
       configuration: { allowWrite: [], denyWrite: [], allowedDomains: [] },
+      commandDomains: [],
     });
     expect(host.assert).not.toHaveBeenCalled();
+  });
+
+  it("adds a trusted project's sandbox lists, its hosts per command only", async () => {
+    const directory = testProjectDirectory();
+    onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+    mkdirSync(join(directory, ".opencode"));
+    writeFileSync(
+      join(directory, ".opencode", "sandbox-reviewer.jsonc"),
+      '{ "sandbox": { "allowWrite": ["out"], "denyWrite": ["out/keep"], "allowedDomains": ["crates.io"] } }',
+    );
+    const global = { allowWrite: ["/g"], denyWrite: [], allowedDomains: ["example.org"] };
+    const host = fixture({
+      directory,
+      options: { sandbox: global, trustedProjects: [dirname(directory)] },
+    });
+    await host.setup();
+    expect(host.sandbox.start).toHaveBeenCalledExactlyOnceWith({ configuration: global });
+    expect(host.sandbox.checkDomains).toHaveBeenCalledExactlyOnceWith(["crates.io"]);
+    expect(host.tool.description).toContain(`also make writable: ${join(directory, "out")}.`);
+    expect(host.tool.description).toContain("Network access is limited to example.org, crates.io.");
+
+    await host.before(shellCall());
+    await host.shellBefore({ command, cwd: directory, shell });
+    expect(host.sandbox.wrap).toHaveBeenCalledWith(
+      expect.objectContaining({
+        configuration: {
+          allowWrite: ["/g", join(directory, "out")],
+          denyWrite: [join(directory, "out", "keep")],
+          allowedDomains: ["example.org"],
+        },
+        commandDomains: ["crates.io"],
+      }),
+    );
+  });
+
+  it("ignores an untrusted project's file and tells the agent to tell the user", async () => {
+    const directory = testProjectDirectory();
+    onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+    mkdirSync(join(directory, ".opencode"));
+    writeFileSync(
+      join(directory, ".opencode", "sandbox-reviewer.jsonc"),
+      '{ "sandbox": { "allowWrite": ["/"] } }',
+    );
+    const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    onTestFinished(() => stderr.mockRestore());
+    const host = fixture({ directory });
+    await host.setup();
+    expect(host.tool.description).toMatch(
+      /Tell the user, once: .* not in the plugin's trustedProjects/,
+    );
+    expect(stderr).toHaveBeenCalledWith(expect.stringContaining("was ignored"));
+    await host.before(shellCall());
+    await host.shellBefore({ command, cwd: directory, shell });
+    expect(host.sandbox.wrap).toHaveBeenCalledWith(
+      expect.objectContaining({
+        configuration: { allowWrite: [], denyWrite: [], allowedDomains: [] },
+        commandDomains: [],
+      }),
+    );
+  });
+
+  it("reviews a file-tool edit of a protected workspace path and nothing else", async () => {
+    const host = fixture();
+    await host.setup();
+    const edit = (tool: string, input: Record<string, unknown>) =>
+      host.before({
+        sessionID: "session-1",
+        agent: "build",
+        messageID: "msg-1",
+        id: "call-1",
+        tool,
+        input,
+      });
+    await edit("edit", { path: "src/main.ts", oldString: "a", newString: "b" });
+    await edit("read", { filePath: "AGENTS.md" });
+    expect(host.assert).not.toHaveBeenCalled();
+
+    host.assert.mockImplementationOnce(async (request) => {
+      const event = { ...request, effect: "ask" };
+      await host.evaluate(event);
+      expect(event).toMatchObject({ effect: "allow", message: "reviewed" });
+    });
+    await edit("write", {
+      path: join(host.directory, ".opencode", "sandbox-reviewer.jsonc"),
+      content: "{}",
+    });
+    expect(host.assert).toHaveBeenCalledExactlyOnceWith({
+      sessionID: "session-1",
+      agent: "build",
+      action: protectedEditAction,
+      resources: [join(host.directory, ".opencode", "sandbox-reviewer.jsonc")],
+      metadata: {
+        tool: "write",
+        input: { path: join(host.directory, ".opencode", "sandbox-reviewer.jsonc"), content: "{}" },
+      },
+      source,
+    });
+    expect(host.review).toHaveBeenCalledOnce();
+
+    const error = new Error("rejected");
+    host.assert.mockRejectedValueOnce(error);
+    const patchText =
+      "*** Begin Patch\n*** Update File: notes.md\n@@\n-a\n+b\n*** Update File: AGENTS.md\n@@\n-a\n+b\n*** End Patch";
+    await expect(edit("patch", { patchText })).rejects.toBe(error);
+    expect(host.assert).toHaveBeenLastCalledWith(
+      expect.objectContaining({ resources: [join(host.directory, "AGENTS.md")] }),
+    );
+  });
+
+  it("denies a protected edit with a pointer to the user", async () => {
+    const host = fixture();
+    await host.setup();
+    host.review.mockResolvedValueOnce({ verdict: "deny", reason: "widens its own sandbox" });
+    const event = askEvent({ action: protectedEditAction, resources: ["AGENTS.md"] });
+    await host.evaluate(event);
+    expect(event).toMatchObject({
+      effect: "deny",
+      message: expect.stringContaining("ask the user to make or authorize this change"),
+    });
   });
 
   it("leaves a pending unsandboxed call unclaimed and wraps an identical waiting call", async () => {

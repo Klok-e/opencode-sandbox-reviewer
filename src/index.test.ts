@@ -12,7 +12,7 @@ describe("plugin entrypoint", () => {
     const start = vi.fn(async () => undefined);
     const createReviewer = vi.fn(() => ({ review: vi.fn() }));
     const definition = createSandboxReviewerPlugin({
-      dependencies: { sandbox: { start, wrap: vi.fn() }, createReviewer },
+      dependencies: { sandbox: { start, checkDomains: vi.fn(), wrap: vi.fn() }, createReviewer },
     });
     const directory = process.cwd();
     await definition.setup({
