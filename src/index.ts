@@ -40,11 +40,10 @@ const createReviewer: PluginDependencies["createReviewer"] = (input) => {
 
 /**
  * The review counter of the whole server process, which may load this module
- * once per project, so a session's counts keep one owner. The key names the
- * counter's version, so a reload with another shape starts a new one.
+ * once per project, so a session's counts keep one owner.
  */
 function processReviewCounter(): SharedReviewCounter {
-  const key = Symbol.for("opencode-sandbox-reviewer.review-counter.v1");
+  const key = Symbol.for("opencode-sandbox-reviewer.review-counter");
   const holder = globalThis as { [key]?: SharedReviewCounter };
   holder[key] ??= createSharedReviewCounter();
   return holder[key];

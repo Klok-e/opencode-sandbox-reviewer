@@ -23,23 +23,6 @@ describe("targetedPaths", () => {
     ).toEqual(["src/a.ts", join(project, "b.ts")]);
   });
 
-  it("falls back to the metadata external target when the resources are empty", () => {
-    expect(
-      targetedPaths({
-        action: "external_directory",
-        resources: [],
-        metadata: { filepath: "/elsewhere/file.txt" },
-      }),
-    ).toEqual(["/elsewhere/file.txt"]);
-    expect(
-      targetedPaths({
-        action: "external_directory",
-        resources: [],
-        metadata: { parentDir: "/elsewhere" },
-      }),
-    ).toEqual(["/elsewhere"]);
-  });
-
   it("takes only the search anchor for grep and glob, never the query", () => {
     expect(
       targetedPaths({

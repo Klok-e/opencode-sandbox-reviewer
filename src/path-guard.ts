@@ -38,10 +38,7 @@ export function targetedPaths(ask: PermissionAsk): string[] {
   if (ask.action === "grep" || ask.action === "glob") {
     return nonEmptyStrings([ask.metadata?.path]);
   }
-  const resources = nonEmptyStrings(ask.resources);
-  if (resources.length > 0 || ask.action !== "external_directory") return resources;
-  // Older V2 asks carry the external target in the metadata instead.
-  return nonEmptyStrings([ask.metadata?.filepath, ask.metadata?.parentDir]);
+  return nonEmptyStrings(ask.resources);
 }
 
 /**

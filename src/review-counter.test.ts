@@ -20,10 +20,12 @@ describe("createReviewCounter", () => {
     expect(emit).toHaveBeenCalledTimes(2);
   });
 
-  it("starts from zero on unreadable or malformed storage and ignores write failures", async () => {
+  it("starts from zero on unreadable storage and ignores write failures", async () => {
     const counter = createReviewCounter({
       storage: {
-        get: async () => ({ reviewed: -3, denied: "x" }),
+        get: async () => {
+          throw new Error("storage unavailable");
+        },
         set: async () => {
           throw new Error("disk full");
         },

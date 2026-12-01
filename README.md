@@ -243,9 +243,7 @@ denied). Requests settled without a review, such as a sandboxed command's or one
 decides, are not counted. The counts are kept in the plugin's storage, so they survive a restart,
 and the server part serves them over the plugin's RPC (`opencode-sandbox-reviewer`, method
 `counts`, event `counted`). The desktop app loads the GUI part of plugins in the global
-`opencode.json(c)`; **Settings > Extensions > Plugins** can turn it off. The server reads which parts
-a plugin has from its `package.json` and keeps that until it restarts, so after updating a checkout
-from a version without the GUI part, run `opencode service restart` once.
+`opencode.json(c)`; **Settings > Extensions > Plugins** can turn it off.
 
 ### Audit log
 

@@ -94,9 +94,8 @@ describe("createRootSessionResolver", () => {
 });
 
 describe("parentIdentifier", () => {
-  it("reads parentID from a bare or {data}-wrapped session", () => {
+  it("reads parentID from a session", () => {
     expect(parentIdentifier({ id: "child", parentID: "root" })).toBe("root");
-    expect(parentIdentifier({ data: { id: "child", parentID: "root" } })).toBe("root");
     expect(parentIdentifier({ id: "root" })).toBeUndefined();
     expect(parentIdentifier({ id: "root", parentID: null })).toBeUndefined();
   });

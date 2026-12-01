@@ -9,14 +9,7 @@ function storageKey(sessionID: string): string {
   return `review-counts/${sessionID}`;
 }
 
-function countOrZero(field: unknown): number {
-  return typeof field === "number" && Number.isInteger(field) && field >= 0 ? field : 0;
-}
-
-function parseCounts(value: unknown): ReviewCounts {
-  const record = (value ?? {}) as Partial<Record<keyof ReviewCounts, unknown>>;
-  return { reviewed: countOrZero(record.reviewed), denied: countOrZero(record.denied) };
-}
+const noReviews: ReviewCounts = { reviewed: 0, denied: 0 };
 
 export type ReviewCounter = {
   get(sessionID: string): Promise<ReviewCounts>;
@@ -41,8 +34,8 @@ export function createReviewCounter(input: {
     if (counts === undefined) {
       counts = input.storage
         .get(storageKey(sessionID))
-        .then(parseCounts)
-        .catch(() => parseCounts(undefined));
+        .then((stored) => ({ ...((stored as ReviewCounts | undefined) ?? noReviews) }))
+        .catch(() => ({ ...noReviews }));
       loaded.set(sessionID, counts);
     }
     return counts;

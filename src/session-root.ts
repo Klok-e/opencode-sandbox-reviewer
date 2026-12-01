@@ -73,10 +73,9 @@ const sessionSchema = z.object({
   parentID: z.optional(z.nullable(z.string())),
 });
 
-/** The `parentID` of a session (bare or wrapped in `{data}`), `undefined` for a root. */
+/** The `parentID` of a session, `undefined` for a root. */
 export function parentIdentifier(input: unknown): string | undefined {
-  const wrapped = z.object({ data: sessionSchema }).safeParse(input);
-  const session = wrapped.success ? wrapped.data.data : sessionSchema.safeParse(input).data;
+  const session = sessionSchema.safeParse(input).data;
   if (session === undefined) throw new Error("OpenCode did not return the session.");
   return session.parentID ?? undefined;
 }
