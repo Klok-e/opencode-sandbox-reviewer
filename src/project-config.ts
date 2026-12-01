@@ -3,19 +3,28 @@ import { join } from "node:path";
 
 import * as z from "zod/mini";
 
-import { type PluginConfiguration, sandboxLists, sandboxListsSchema } from "./config.js";
+import {
+  instructionsSchema,
+  joinInstructions,
+  type PluginConfiguration,
+  sandboxLists,
+  sandboxListsSchema,
+} from "./config.js";
 import { expandPath, within } from "./sandbox.js";
 
-/** The project's own sandbox settings, relative to the project directory. */
+/** The project's own sandbox and reviewer settings, relative to the project directory. */
 export const projectConfigPath = join(".opencode", "sandbox-reviewer.jsonc");
 
 const projectConfigurationSchema = z.strictObject({
   sandbox: z.optional(sandboxListsSchema),
+  reviewer: z.optional(z.strictObject({ instructions: z.optional(instructionsSchema) })),
 });
 
 export type ProjectConfiguration = {
   /** What the project adds to the global sandbox lists, paths absolute. */
   sandbox: PluginConfiguration["sandbox"];
+  /** The project's review policy, replacing the configured or default one. */
+  instructions?: string;
   /** Why a project file present was not used, for the user. */
   warning?: string;
 };
@@ -33,6 +42,8 @@ export async function loadProjectConfiguration(input: {
   trustedProjects: readonly string[];
   /** Rejects network entries the sandbox would refuse, with the reason. */
   checkDomains?: (domains: string[]) => void;
+  /** The limits the plugin options set for `reviewer.instructions`. */
+  limits: { maxInstructionsChars: number; maxInputBytes: number };
 }): Promise<ProjectConfiguration> {
   const file = join(input.directory, projectConfigPath);
   let text: string;
@@ -77,12 +88,18 @@ export async function loadProjectConfiguration(input: {
     denyWrite: lists.denyWrite.map(expand),
     allowedDomains: lists.allowedDomains,
   };
+  let instructions: string | undefined;
   try {
     input.checkDomains?.(sandbox.allowedDomains);
+    instructions = joinInstructions({
+      input: result.data.reviewer?.instructions,
+      maxChars: input.limits.maxInstructionsChars,
+      maxInputBytes: input.limits.maxInputBytes,
+    });
   } catch (error) {
     return invalid(error instanceof Error ? error.message : String(error));
   }
-  return { sandbox };
+  return { sandbox, ...(instructions === undefined ? {} : { instructions }) };
 }
 
 async function realOrSelf(path: string): Promise<string> {

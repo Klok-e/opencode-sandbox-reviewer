@@ -249,6 +249,7 @@ export function createPlugin(
         home: dependencies.home ?? homedir(),
         trustedProjects: configuration.trustedProjects,
         checkDomains: (domains) => sandbox.checkDomains(domains),
+        limits: configuration.reviewer,
       });
       if (project.warning !== undefined) process.stderr.write(`${pluginID}: ${project.warning}\n`);
       // The project's hosts are not here: they apply to this project's commands only.
@@ -257,7 +258,16 @@ export function createPlugin(
         allowWrite: [...configuration.sandbox.allowWrite, ...project.sandbox.allowWrite],
         denyWrite: [...configuration.sandbox.denyWrite, ...project.sandbox.denyWrite],
       };
-      const reviewer = dependencies.createReviewer({ configuration, directory });
+      const reviewer = dependencies.createReviewer({
+        configuration:
+          project.instructions === undefined
+            ? configuration
+            : {
+                ...configuration,
+                reviewer: { ...configuration.reviewer, instructions: project.instructions },
+              },
+        directory,
+      });
 
       const intents = new Map<string, LivePrompt>();
       const conversation = (sessionID: string) =>

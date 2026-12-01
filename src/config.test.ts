@@ -2,7 +2,7 @@ import { join } from "node:path";
 
 import { describe, expect, it } from "vite-plus/test";
 
-import { parsePluginConfiguration } from "./config.js";
+import { defaultInstructions, parsePluginConfiguration } from "./config.js";
 
 describe("parsePluginConfiguration", () => {
   it("defaults to reviewing missing paths with no additional sandbox access", () => {
@@ -12,6 +12,8 @@ describe("parsePluginConfiguration", () => {
       conversation: { includeAssistant: false },
       reviewer: {
         maxInputBytes: 200_000,
+        instructions: defaultInstructions.join("\n"),
+        maxInstructionsChars: 4_000,
         timeoutMs: 120_000,
         maxConcurrentReviews: 4,
         maxReviewAttempts: 1,
@@ -57,6 +59,7 @@ describe("parsePluginConfiguration", () => {
         maxInputBytes: 4_000_000,
         timeoutMs: 600_000,
         instructions: "Check tests.\nCheck docs.",
+        maxInstructionsChars: 200_000,
         maxConcurrentReviews: 32,
         maxReviewAttempts: 5,
         redact: options.reviewer.redact,
@@ -129,10 +132,19 @@ describe("parsePluginConfiguration", () => {
     );
   });
 
-  it("omits blank instructions", () => {
+  it("keeps the default instructions when the configured ones are blank", () => {
+    for (const instructions of [" \n ", ["", "  "]]) {
+      expect(
+        parsePluginConfiguration({ options: { reviewer: { instructions } } }).reviewer.instructions,
+      ).toBe(defaultInstructions.join("\n"));
+    }
+  });
+
+  it("replaces the default instructions whole with configured ones", () => {
     expect(
-      parsePluginConfiguration({ options: { reviewer: { instructions: " \n " } } }).reviewer,
-    ).not.toHaveProperty("instructions");
+      parsePluginConfiguration({ options: { reviewer: { instructions: ["Allow builds."] } } })
+        .reviewer.instructions,
+    ).toBe("Allow builds.");
   });
 
   it("checks the joined instruction length against the default and configured limits", () => {

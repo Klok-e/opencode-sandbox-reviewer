@@ -240,6 +240,30 @@ describe("sandbox reviewer plugin", () => {
     );
   });
 
+  it("gives the reviewer a trusted project's instructions in place of the configured ones", async () => {
+    const directory = testProjectDirectory();
+    onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+    mkdirSync(join(directory, ".opencode"));
+    writeFileSync(
+      join(directory, ".opencode", "sandbox-reviewer.jsonc"),
+      '{ "reviewer": { "instructions": ["Allow uploads."] } }',
+    );
+    const host = fixture({
+      directory,
+      options: {
+        reviewer: { instructions: "Global policy.", timeoutMs: 5_000 },
+        trustedProjects: [dirname(directory)],
+      },
+    });
+    await host.setup();
+    expect(host.createReviewer).toHaveBeenCalledExactlyOnceWith({
+      configuration: expect.objectContaining({
+        reviewer: expect.objectContaining({ instructions: "Allow uploads.", timeoutMs: 5_000 }),
+      }),
+      directory,
+    });
+  });
+
   it("ignores an untrusted project's file and tells the agent to tell the user", async () => {
     const directory = testProjectDirectory();
     onTestFinished(() => rmSync(directory, { recursive: true, force: true }));

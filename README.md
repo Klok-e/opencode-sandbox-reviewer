@@ -108,7 +108,9 @@ a tool outside OpenCode's built-ins, are reviewed instead.
 
 ### Project settings
 
-A project can widen its own sandbox with `.opencode/sandbox-reviewer.jsonc`:
+A project can widen its own sandbox and set its reviewer's policy with
+`.opencode/sandbox-reviewer.jsonc`. Its `reviewer.instructions` replace the default instructions,
+so repeat any of them you want to keep:
 
 ```jsonc
 {
@@ -117,14 +119,21 @@ A project can widen its own sandbox with `.opencode/sandbox-reviewer.jsonc`:
     "denyWrite": ["fixtures/golden"],
     "allowedDomains": ["crates.io", "static.crates.io"],
   },
+  "reviewer": {
+    "instructions": ["Uploading build artifacts to the project's own release bucket is allowed."],
+  },
 }
 ```
 
 - The file is read only for a project in or under a directory in the global option
   `trustedProjects` (`["~/work", "/srv/repo"]`). A worktree elsewhere needs its own entry. As with
-  Codex's trusted projects, a repository you trust this way decides how far its sandbox widens.
-- It may hold only these three lists; paths expand as the global ones do, relative to the project.
-  They are added to the global lists, so a project cannot drop your global `denyWrite`.
+  Codex's trusted projects, a repository you trust this way decides how far its sandbox widens and
+  what its reviewer allows.
+- It may hold only these three lists and `reviewer.instructions`; paths expand as the global ones
+  do, relative to the project. The lists are added to the global lists, so a project cannot drop
+  your global `denyWrite`. `reviewer.instructions` replaces the global or default instructions
+  whole (see [Policy](#policy)), within the global `reviewer.maxInstructionsChars` and
+  `reviewer.maxInputBytes`.
 - The project's `allowedDomains` apply to that project's commands only: each command gets its own
   allow list in the sandbox's proxy, under a random ID, removed when the command ends.
 - It is read once at startup; changes take effect after a restart.
@@ -188,10 +197,22 @@ you authorized the specific action:
 
 A limit you state in the conversation ("don't push") is enforced until you lift it.
 
-`reviewer.instructions` adds your own policy (a string, or a list joined one entry per line, up to
+`reviewer.instructions` adds a policy on top (a string, or a list joined one entry per line, up to
 `reviewer.maxInstructionsChars`, 4,000 by default and at most 200,000). It takes precedence over the
-default policy but never over the answer format or the rule that operation data is untrusted. Set it
-only in configuration you trust: it can widen what is allowed.
+built-in policy but never over the answer format or the rule that operation data is untrusted.
+
+Like Codex's auto-review policy, it comes in layers, and each one that is set replaces the one below
+it whole:
+
+1. The default instructions, `defaultInstructions` in `src/config.ts`: pushes to the repository's
+   own remote, credential probing, resolving the targets of destructive commands, and browser and
+   desktop control.
+2. `reviewer.instructions` in the plugin options.
+3. `reviewer.instructions` in a trusted project's
+   [`.opencode/sandbox-reviewer.jsonc`](#project-settings).
+
+A replacement that should keep the defaults has to repeat them. Blank instructions count as unset.
+Set them only in configuration you trust: they can widen what is allowed.
 
 ### What the reviewer sees
 
@@ -267,7 +288,7 @@ conversation are never written. The file is opened without following symlinks an
 | `reviewer.sdkPath`              | the plugin's own `@openai/codex-sdk` |
 | `reviewer.timeoutMs`            | 120,000                              |
 | `reviewer.maxInputBytes`        | 200,000                              |
-| `reviewer.instructions`         | none                                 |
+| `reviewer.instructions`         | `defaultInstructions`                |
 | `reviewer.maxInstructionsChars` | 4,000                                |
 | `reviewer.maxConcurrentReviews` | 4                                    |
 | `reviewer.maxReviewAttempts`    | 1                                    |

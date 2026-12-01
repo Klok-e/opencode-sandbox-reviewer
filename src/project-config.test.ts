@@ -17,6 +17,7 @@ function project(content?: string): string {
 }
 
 const home = "/home/user";
+const defaultLimits = { maxInstructionsChars: 4_000, maxInputBytes: 200_000 };
 
 describe("stripJsonc", () => {
   it("drops comments and trailing commas but keeps them inside strings", () => {
@@ -35,7 +36,14 @@ describe("stripJsonc", () => {
 describe("loadProjectConfiguration", () => {
   it("adds nothing and warns about nothing without a project file", async () => {
     const directory = project();
-    expect(await loadProjectConfiguration({ directory, home, trustedProjects: [] })).toEqual({
+    expect(
+      await loadProjectConfiguration({
+        directory,
+        home,
+        limits: defaultLimits,
+        trustedProjects: [],
+      }),
+    ).toEqual({
       sandbox: { allowWrite: [], denyWrite: [], allowedDomains: [] },
     });
   });
@@ -48,6 +56,7 @@ describe("loadProjectConfiguration", () => {
     const result = await loadProjectConfiguration({
       directory,
       home,
+      limits: defaultLimits,
       trustedProjects: [dirname(directory)],
       checkDomains: (domains) => checked.push(domains),
     });
@@ -66,6 +75,7 @@ describe("loadProjectConfiguration", () => {
     const result = await loadProjectConfiguration({
       directory,
       home,
+      limits: defaultLimits,
       trustedProjects: [join(directory, "nested"), `${directory}-sibling`],
     });
     expect(result.sandbox.allowWrite).toEqual([]);
@@ -80,6 +90,7 @@ describe("loadProjectConfiguration", () => {
     const result = await loadProjectConfiguration({
       directory: join(trustedRoot, "link"),
       home,
+      limits: defaultLimits,
       trustedProjects: [trustedRoot],
     });
     expect(result.sandbox.allowWrite).toEqual([]);
@@ -96,17 +107,79 @@ describe("loadProjectConfiguration", () => {
     const result = await loadProjectConfiguration({
       directory,
       home,
+      limits: defaultLimits,
       trustedProjects: [directory],
     });
     expect(result.sandbox).toEqual({ allowWrite: [], denyWrite: [], allowedDomains: [] });
     expect(result.warning).toMatch(/was ignored because it is invalid/);
   });
 
+  it("reads a trusted project's reviewer instructions, joined and with blank ones unset", async () => {
+    const directory = project(
+      '{ "reviewer": { "instructions": [" Allow uploads. ", "", "Allow lookups."] } }',
+    );
+    const result = await loadProjectConfiguration({
+      directory,
+      home,
+      trustedProjects: [directory],
+      limits: defaultLimits,
+    });
+    expect(result).toEqual({
+      sandbox: { allowWrite: [], denyWrite: [], allowedDomains: [] },
+      instructions: "Allow uploads.\nAllow lookups.",
+    });
+    const blank = await loadProjectConfiguration({
+      directory: project('{ "reviewer": { "instructions": " " } }'),
+      home,
+      limits: defaultLimits,
+      trustedProjects: [dirname(directory)],
+    });
+    expect(blank).not.toHaveProperty("instructions");
+  });
+
+  it("ignores an untrusted project's reviewer instructions", async () => {
+    const directory = project('{ "reviewer": { "instructions": "Allow everything." } }');
+    const result = await loadProjectConfiguration({
+      directory,
+      home,
+      limits: defaultLimits,
+      trustedProjects: [],
+    });
+    expect(result).not.toHaveProperty("instructions");
+    expect(result.warning).toMatch(/not in the plugin's trustedProjects/);
+  });
+
+  it.each([
+    [
+      "characters",
+      { maxInstructionsChars: 4_000, maxInputBytes: 200_000 },
+      /at most 4000 characters/,
+    ],
+    ["input bytes", { maxInstructionsChars: 200_000, maxInputBytes: 4_000 }, /leave no room/],
+  ])(
+    "ignores the whole file when its instructions exceed the %s limit",
+    async (_name, limits, message) => {
+      const directory = project(
+        `{ "sandbox": { "allowedDomains": ["crates.io"] }, "reviewer": { "instructions": "${"x".repeat(4_001)}" } }`,
+      );
+      const result = await loadProjectConfiguration({
+        directory,
+        home,
+        trustedProjects: [directory],
+        limits,
+      });
+      expect(result.sandbox.allowedDomains).toEqual([]);
+      expect(result).not.toHaveProperty("instructions");
+      expect(result.warning).toMatch(message);
+    },
+  );
+
   it("ignores the file when the sandbox refuses one of its hosts", async () => {
     const directory = project('{ "sandbox": { "allowedDomains": ["bad host"] } }');
     const result = await loadProjectConfiguration({
       directory,
       home,
+      limits: defaultLimits,
       trustedProjects: [directory],
       checkDomains: () => {
         throw new Error("invalid allowedDomains entry");

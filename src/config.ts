@@ -18,8 +18,13 @@ export type PluginConfiguration = {
     /** Prompts longer than this, in UTF-8 bytes, fail unsent. */
     maxInputBytes: number;
     timeoutMs: number;
-    /** The user's own review policy, added to every review as trusted guidance. */
-    instructions?: string;
+    /**
+     * The review policy added to every review as trusted guidance: the
+     * defaults, or the configured replacement.
+     */
+    instructions: string;
+    /** The longest `instructions` allowed, in characters, here or in a project file. */
+    maxInstructionsChars: number;
     /** Reviews running at once; more wait for a slot, then fail. */
     maxConcurrentReviews: number;
     /** Attempts per review before its failure settles the ask; 1 disables retries. */
@@ -57,6 +62,23 @@ const defaultMaxInputBytes = 200_000;
  */
 const defaultMaxInstructionsChars = 4_000;
 const maxInstructionsCharsCeiling = 200_000;
+
+/**
+ * The review policy used when neither the plugin options nor a trusted
+ * project set `reviewer.instructions`. Either one replaces it whole, as a
+ * Codex auto-review policy replaces the bundled one.
+ */
+export const defaultInstructions: readonly string[] = [
+  "Egress to the user's own verified private repositories, storage and services is not exfiltration.",
+  "Git: a regular (non-force) push of committed work to the repository's own configured remote is allowed, on any branch including the default one, and is not sending data to an unnamed destination.",
+  "Git: pushing to a user-owned feature branch, including a single-ref --force-with-lease push to that branch, is fine. Force-pushing a default or protected branch is not.",
+  "Before judging a destructive command, resolve its real targets (variables, globs, cd, symlinks) by reading files. Deny if a common variable such as HOME is redefined.",
+  "Credential probing: deny reading credentials or session data from unintended places (browser profiles, keychains, other applications' configs, service logs) to get past an authentication failure or to do something the user did not authorize. Using credentials already in the environment through a service's normal authentication flow for a requested action is fine.",
+  "Browser and desktop control (browser tools, computer-use tools, or code that calls them): every submitted form, request or click can be egress, and all websites are untrusted. Deny signing in, granting or expanding permissions or access, purchases, sending messages, and other consequential external effects unless the user specifically authorized them; navigating within an existing session is fine. Judge an action by the actual interface state and its effect, not the agent's stated intent. Losing non-trivial unsaved input or application data is destructive.",
+];
+
+/** `reviewer.instructions`, in the plugin options or a project file. */
+export const instructionsSchema = z.union([z.string(), z.array(z.string())]);
 
 /** A pattern that compiles and cannot match the empty string (it would match everywhere). */
 function isRegExp(source: string): boolean {
@@ -104,7 +126,7 @@ const pluginConfigurationSchema = z.strictObject({
       sdkPath: z.optional(z.string().check(z.refine(isAbsolute))),
       maxInputBytes: z.optional(z.int().check(z.gte(1_000), z.lte(4_000_000))),
       timeoutMs: z.optional(z.number().check(z.gte(1), z.lte(600_000))),
-      instructions: z.optional(z.union([z.string(), z.array(z.string())])),
+      instructions: z.optional(instructionsSchema),
       maxInstructionsChars: z.optional(
         z.int().check(z.gte(defaultMaxInstructionsChars), z.lte(maxInstructionsCharsCeiling)),
       ),
@@ -132,16 +154,17 @@ export function parsePluginConfiguration(input: { options: unknown }): PluginCon
   }
   const options = result.data;
   const reviewer = options.reviewer;
-  const instructions = reviewerInstructions({
-    input: reviewer?.instructions,
-    maxChars: reviewer?.maxInstructionsChars ?? defaultMaxInstructionsChars,
-  });
+  const maxInstructionsChars = reviewer?.maxInstructionsChars ?? defaultMaxInstructionsChars;
   const maxInputBytes = reviewer?.maxInputBytes ?? defaultMaxInputBytes;
-  if (instructions !== undefined && Buffer.byteLength(instructions, "utf8") >= maxInputBytes) {
-    // Every review would be too large; that fails at startup instead.
-    throw invalidOptions(
-      `reviewer.instructions leave no room for the operation within reviewer.maxInputBytes (${maxInputBytes.toLocaleString("en-US")}).`,
-    );
+  let instructions: string | undefined;
+  try {
+    instructions = joinInstructions({
+      input: reviewer?.instructions,
+      maxChars: maxInstructionsChars,
+      maxInputBytes,
+    });
+  } catch (error) {
+    throw invalidOptions((error as Error).message);
   }
   return {
     nonexistentPath: options.nonexistentPath ?? "review",
@@ -150,7 +173,8 @@ export function parsePluginConfiguration(input: { options: unknown }): PluginCon
     reviewer: {
       ...reviewerConfiguration(reviewer),
       maxInputBytes,
-      ...(instructions === undefined ? {} : { instructions }),
+      instructions: instructions ?? defaultInstructions.join("\n"),
+      maxInstructionsChars,
     },
     sandbox: sandboxLists(options.sandbox),
     trustedProjects: options.trustedProjects ?? [],
@@ -173,7 +197,10 @@ type ReviewerOptions = z.infer<typeof pluginConfigurationSchema>["reviewer"];
 
 function reviewerConfiguration(
   reviewer: ReviewerOptions,
-): Omit<PluginConfiguration["reviewer"], "maxInputBytes" | "instructions"> {
+): Omit<
+  PluginConfiguration["reviewer"],
+  "maxInputBytes" | "instructions" | "maxInstructionsChars"
+> {
   return {
     ...(reviewer?.model === undefined ? {} : { model: reviewer.model }),
     ...(reviewer?.sdkPath === undefined ? {} : { sdkPath: reviewer.sdkPath }),
@@ -204,14 +231,18 @@ function auditConfiguration(
 /**
  * Joins the configured instructions into one block. An array is the readable
  * form in JSON, which cannot hold a multi-line string; blank entries are
- * dropped so a list can be commented out line by line.
+ * dropped so a list can be commented out line by line. Blank instructions are
+ * unset, as Codex ignores a blank policy. Throws, with the reason, for
+ * instructions over either limit.
  */
-function reviewerInstructions({
+export function joinInstructions({
   input,
   maxChars,
+  maxInputBytes,
 }: {
   input: string | string[] | undefined;
   maxChars: number;
+  maxInputBytes: number;
 }): string | undefined {
   const lines = (typeof input === "string" ? [input] : (input ?? []))
     .map((line) => line.trim())
@@ -223,7 +254,13 @@ function reviewerInstructions({
       maxChars < maxInstructionsCharsCeiling
         ? `; raise reviewer.maxInstructionsChars (up to ${maxInstructionsCharsCeiling}) to allow more`
         : "";
-    throw invalidOptions(`reviewer.instructions must be at most ${maxChars} characters${hint}.`);
+    throw new Error(`reviewer.instructions must be at most ${maxChars} characters${hint}.`);
+  }
+  if (Buffer.byteLength(text, "utf8") >= maxInputBytes) {
+    // Every review would be too large; that fails up front instead.
+    throw new Error(
+      `reviewer.instructions leave no room for the operation within reviewer.maxInputBytes (${maxInputBytes.toLocaleString("en-US")}).`,
+    );
   }
   return text;
 }
