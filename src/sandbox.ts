@@ -1,7 +1,17 @@
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { rmSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
@@ -219,6 +229,112 @@ async function isDirectory(path: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/**
+ * The host's GPU render nodes. They allow rendering and compute, but not
+ * display control, which needs the primary `card*` nodes.
+ */
+export async function gpuRenderNodes(directory = join("/dev", "dri")): Promise<string[]> {
+  try {
+    return (await readdir(directory))
+      .filter((name) => /^renderD\d+$/.test(name))
+      .toSorted()
+      .map((name) => join(directory, name));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The words of a POSIX shell command line with the offset each ends at, for
+ * the quoting srt emits: single quotes, double quotes and backslashes.
+ */
+function shellWords(line: string): { word: string; end: number }[] {
+  const words: { word: string; end: number }[] = [];
+  let word: string | undefined;
+  let index = 0;
+  const finish = () => {
+    if (word !== undefined) words.push({ word, end: index });
+    word = undefined;
+  };
+  while (index < line.length) {
+    const character = line[index] ?? "";
+    if (/\s/.test(character)) {
+      finish();
+      index += 1;
+    } else if (character === "'") {
+      const close = line.indexOf("'", index + 1);
+      if (close === -1) throw new SyntaxError("Unterminated single quote.");
+      word = (word ?? "") + line.slice(index + 1, close);
+      index = close + 1;
+    } else if (character === '"') {
+      let text = "";
+      index += 1;
+      while (index < line.length && line[index] !== '"') {
+        if (line[index] === "\\" && index + 1 < line.length) index += 1;
+        text += line[index];
+        index += 1;
+      }
+      if (index >= line.length) throw new SyntaxError("Unterminated double quote.");
+      word = (word ?? "") + text;
+      index += 1;
+    } else if (character === "\\" && index + 1 < line.length) {
+      word = (word ?? "") + (line[index + 1] ?? "");
+      index += 2;
+    } else {
+      word = (word ?? "") + character;
+      index += 1;
+    }
+  }
+  finish();
+  return words;
+}
+
+/** For `withDevices`: srt's command line is not shaped as the plugin expects. */
+function unexpectedSandboxCommandLine(): never {
+  throw new Error(
+    "opencode-sandbox-reviewer: sandbox.gpu cannot give the command the GPU, because the sandbox runtime's command line no longer mounts `--dev /dev` where the plugin expects it. Turn sandbox.gpu off, or update the plugin for this sandbox runtime.",
+  );
+}
+
+/**
+ * The sandboxed command line with `devices` bound into the sandbox's `/dev`.
+ * srt mounts a minimal `/dev` and has no setting for devices, so the binds go
+ * into its bwrap command line, `<shell> -c <line>`, right after its
+ * `--dev /dev --unshare-pid`, found as words among bwrap's own options,
+ * before the `--` that starts the command. Throws when the command line no
+ * longer has that shape, rather than running the command without the devices.
+ */
+export function withDevices(input: {
+  argv: readonly string[];
+  devices: readonly string[];
+}): string[] {
+  if (input.devices.length === 0) return [...input.argv];
+  const [shell, flag, line] = input.argv;
+  if (input.argv.length !== 3 || shell === undefined || flag !== "-c" || line === undefined) {
+    return unexpectedSandboxCommandLine();
+  }
+  let words: { word: string; end: number }[];
+  try {
+    words = shellWords(line);
+  } catch {
+    return unexpectedSandboxCommandLine();
+  }
+  const separator = words.findIndex(({ word }) => word === "--");
+  const options = separator === -1 ? [] : words.slice(0, separator);
+  const at = options.findIndex(
+    ({ word }, index) =>
+      word === "--dev" &&
+      options[index + 1]?.word === "/dev" &&
+      options[index + 2]?.word === "--unshare-pid",
+  );
+  const mount = options[at + 1];
+  if (at === -1 || mount === undefined) return unexpectedSandboxCommandLine();
+  const binds = input.devices
+    .map((device) => ` --dev-bind ${shellQuote(device)} ${shellQuote(device)}`)
+    .join("");
+  return [shell, flag, `${line.slice(0, mount.end)}${binds}${line.slice(mount.end)}`];
 }
 
 /** A string as one single-quoted POSIX shell word. */
@@ -533,7 +649,11 @@ export function createSandboxDriver(): SandboxDriver {
       );
       // From here on the wrap counts, so it must reach the tracker.
       let directory: string;
+      let sandboxed: string[];
       try {
+        sandboxed = input.configuration.gpu
+          ? withDevices({ argv, devices: await gpuRenderNodes() })
+          : [...argv];
         directory = await mkdtemp(join(root, "call-"));
         if (networkID !== undefined) {
           SandboxManager.registerCommandNetworkLists(networkID, {
@@ -563,9 +683,13 @@ export function createSandboxDriver(): SandboxDriver {
       // Named `bash` because OpenCode picks the shell's arguments by its name.
       const shell = join(directory, "bash");
       try {
-        await writeFile(shell, wrapperScript({ command: input.command, argv, pidFile }), {
-          mode: 0o700,
-        });
+        await writeFile(
+          shell,
+          wrapperScript({ command: input.command, argv: sandboxed, pidFile }),
+          {
+            mode: 0o700,
+          },
+        );
       } catch (error) {
         tracked.callEnded();
         throw error;

@@ -39,6 +39,8 @@ export type PluginConfiguration = {
     denyWrite: string[];
     /** Hosts sandboxed commands may reach; none by default. */
     allowedDomains: string[];
+    /** Whether sandboxed commands get the GPU render nodes, `/dev/dri/renderD*`. */
+    gpu: boolean;
   };
   /**
    * Directories whose projects' `.opencode/sandbox-reviewer.jsonc` is loaded,
@@ -91,11 +93,12 @@ function isRegExp(source: string): boolean {
 
 const pathListSchema = z.array(z.string().check(z.minLength(1))).check(z.maxLength(200));
 
-/** The sandbox lists, shared by the plugin options and a project's own file. */
-export const sandboxListsSchema = z.strictObject({
+/** The sandbox settings, shared by the plugin options and a project's own file. */
+export const sandboxSettingsSchema = z.strictObject({
   allowWrite: z.optional(pathListSchema),
   denyWrite: z.optional(pathListSchema),
   allowedDomains: z.optional(pathListSchema),
+  gpu: z.optional(z.boolean()),
 });
 
 const pluginConfigurationSchema = z.strictObject({
@@ -144,7 +147,7 @@ const pluginConfigurationSchema = z.strictObject({
       ),
     }),
   ),
-  sandbox: z.optional(sandboxListsSchema),
+  sandbox: z.optional(sandboxSettingsSchema),
 });
 
 export function parsePluginConfiguration(input: { options: unknown }): PluginConfiguration {
@@ -176,20 +179,21 @@ export function parsePluginConfiguration(input: { options: unknown }): PluginCon
       instructions: instructions ?? defaultInstructions.join("\n"),
       maxInstructionsChars,
     },
-    sandbox: sandboxLists(options.sandbox),
+    sandbox: sandboxSettings(options.sandbox),
     trustedProjects: options.trustedProjects ?? [],
     unreviewedTools: options.unreviewedTools ?? [],
   };
 }
 
-/** Parsed sandbox lists with the missing ones empty. */
-export function sandboxLists(
-  input: z.infer<typeof sandboxListsSchema> | undefined,
+/** Parsed sandbox settings with the missing lists empty and the GPU off. */
+export function sandboxSettings(
+  input: z.infer<typeof sandboxSettingsSchema> | undefined,
 ): PluginConfiguration["sandbox"] {
   return {
     allowWrite: input?.allowWrite ?? [],
     denyWrite: input?.denyWrite ?? [],
     allowedDomains: input?.allowedDomains ?? [],
+    gpu: input?.gpu ?? false,
   };
 }
 

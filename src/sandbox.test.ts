@@ -9,15 +9,17 @@ import {
   createCommandTracker,
   ensureSandboxTmp,
   expandPath,
+  gpuRenderNodes,
   quarantineCreated,
   sandboxPaths,
   shellQuote,
+  withDevices,
   wrapperScript,
 } from "./sandbox.js";
 import { testProjectDirectory } from "./test-directory.js";
 
 const exec = promisify(execFile);
-const configuration = { allowWrite: [], denyWrite: [], allowedDomains: [] };
+const configuration = { allowWrite: [], denyWrite: [], allowedDomains: [], gpu: false };
 
 function testDirectory() {
   const directory = testProjectDirectory();
@@ -55,6 +57,7 @@ describe("sandboxPaths", () => {
         allowWrite: ["~/shared", "build", "missing", "~/.cache"],
         denyWrite: ["~/shared/locked", "build/private", "~/.bashrc", "~/shared-other/config"],
         allowedDomains: [],
+        gpu: false,
       },
     });
     expect(paths.allowWrite).toEqual([workspace, cache, shared, build]);
@@ -83,6 +86,7 @@ describe("sandboxPaths", () => {
         allowWrite: ["~/private/output"],
         denyWrite: ["~/private"],
         allowedDomains: [],
+        gpu: false,
       },
       ownedScratch: [scratch],
     });
@@ -191,6 +195,92 @@ describe("quarantineCreated", () => {
     expect(moved).toEqual([created]);
     await expect(readFile(`${created}.sandbox-created-42`, "utf8")).resolves.toBe("{}");
     await expect(readFile(created, "utf8")).rejects.toThrow();
+  });
+});
+
+describe("gpuRenderNodes", () => {
+  it("lists only render nodes, in order, and none for a missing directory", async () => {
+    const directory = testDirectory();
+    for (const name of ["renderD129", "card1", "renderD128", "by-path"]) {
+      await writeFile(join(directory, name), "");
+    }
+    expect(await gpuRenderNodes(directory)).toEqual([
+      join(directory, "renderD128"),
+      join(directory, "renderD129"),
+    ]);
+    expect(await gpuRenderNodes(join(directory, "missing"))).toEqual([]);
+  });
+});
+
+describe("withDevices", () => {
+  const line =
+    "bwrap --ro-bind / / --dev /dev --unshare-pid --proc /proc -- /bin/sh -c 'echo --dev /dev --unshare-pid'";
+
+  it("binds each device right after srt's own /dev mount", () => {
+    expect(
+      withDevices({ argv: ["/bin/sh", "-c", line], devices: ["/dev/dri/renderD128"] }),
+    ).toEqual([
+      "/bin/sh",
+      "-c",
+      "bwrap --ro-bind / / --dev /dev --dev-bind '/dev/dri/renderD128' '/dev/dri/renderD128' --unshare-pid --proc /proc -- /bin/sh -c 'echo --dev /dev --unshare-pid'",
+    ]);
+  });
+
+  it("leaves the command line alone when there is no device", () => {
+    expect(withDevices({ argv: ["/bin/sh", "-c", "bwrap -- true"], devices: [] })).toEqual([
+      "/bin/sh",
+      "-c",
+      "bwrap -- true",
+    ]);
+  });
+
+  it("ignores the same text inside a quoted mount path", () => {
+    const quoted =
+      "bwrap --bind '/w/x --dev /dev --unshare-pid y' '/w/x --dev /dev --unshare-pid y' --dev /dev --unshare-pid -- true";
+    expect(
+      withDevices({ argv: ["/bin/sh", "-c", quoted], devices: ["/dev/dri/renderD128"] }),
+    ).toEqual([
+      "/bin/sh",
+      "-c",
+      "bwrap --bind '/w/x --dev /dev --unshare-pid y' '/w/x --dev /dev --unshare-pid y' --dev /dev --dev-bind '/dev/dri/renderD128' '/dev/dri/renderD128' --unshare-pid -- true",
+    ]);
+  });
+
+  it("refuses a command line whose only /dev mount text is in the command", () => {
+    expect(() =>
+      withDevices({
+        argv: [
+          "/bin/sh",
+          "-c",
+          "bwrap --ro-bind / / -- /bin/sh -c 'bwrap --dev /dev --unshare-pid'",
+        ],
+        devices: ["/dev/dri/renderD128"],
+      }),
+    ).toThrow(/sandbox\.gpu/);
+    expect(() =>
+      withDevices({
+        argv: ["/bin/sh", "-c", "bwrap --ro-bind / / -- bwrap --dev /dev true"],
+        devices: ["/dev/dri/renderD128"],
+      }),
+    ).toThrow(/sandbox\.gpu/);
+  });
+
+  it("refuses a /dev mount that srt no longer follows with --unshare-pid", () => {
+    expect(() =>
+      withDevices({
+        argv: ["/bin/sh", "-c", "bwrap --dev /dev --proc /proc -- true"],
+        devices: ["/dev/dri/renderD128"],
+      }),
+    ).toThrow(/sandbox\.gpu/);
+  });
+
+  it("refuses a command line without the /dev mount instead of running without the devices", () => {
+    expect(() =>
+      withDevices({ argv: ["/bin/sh", "-c", "bwrap -- true"], devices: ["/dev/dri/renderD128"] }),
+    ).toThrow(/sandbox\.gpu/);
+    expect(() =>
+      withDevices({ argv: ["bwrap", "--dev", "/dev"], devices: ["/dev/dri/renderD128"] }),
+    ).toThrow(/sandbox\.gpu/);
   });
 });
 

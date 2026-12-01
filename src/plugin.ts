@@ -86,6 +86,7 @@ const unsandboxedDescription =
 function sandboxDescription(input: {
   directory: string;
   allowedDomains: string[];
+  gpu: boolean;
   project: ProjectConfiguration;
 }): string {
   const domains = [...new Set([...input.allowedDomains, ...input.project.sandbox.allowedDomains])];
@@ -102,6 +103,11 @@ function sandboxDescription(input: {
     "Some files stay read-only even there: opencode.json(c), .opencode/, AGENTS.md, .envrc and .git/hooks and .git/config, and a command that creates one of them fails.",
     "Everything else is read-only, including the rest of the home directory and the runtime directory in XDG_RUNTIME_DIR (/run/user/<uid>), where tools such as pnpm, gpg or docker keep locks and sockets; connecting to Unix sockets of other programs is blocked too.",
     hosts,
+    ...(input.gpu
+      ? [
+          "The GPU render nodes (/dev/dri/renderD*) are available, so Vulkan and OpenGL can use the GPU.",
+        ]
+      : []),
     'When a needed command fails because of the sandbox ("Read-only file system" or "Permission denied" on such a path, a lock or socket error, or a network error), run it again with unsandboxed: true.',
     "If a failure could be the sandbox and the cause is unclear, retry once with unsandboxed: true before investigating it further; do not work around the sandbox by moving files or changing tool settings.",
     ...(input.project.warning === undefined
@@ -257,6 +263,7 @@ export function createPlugin(
         ...configuration.sandbox,
         allowWrite: [...configuration.sandbox.allowWrite, ...project.sandbox.allowWrite],
         denyWrite: [...configuration.sandbox.denyWrite, ...project.sandbox.denyWrite],
+        gpu: configuration.sandbox.gpu || project.sandbox.gpu,
       };
       const reviewer = dependencies.createReviewer({
         configuration:
@@ -339,6 +346,7 @@ export function createPlugin(
           tool.description = `${tool.description} ${sandboxDescription({
             directory,
             allowedDomains: configuration.sandbox.allowedDomains,
+            gpu: sandboxConfiguration.gpu,
             project,
           })}`;
         });

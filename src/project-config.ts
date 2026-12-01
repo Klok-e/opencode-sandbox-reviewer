@@ -7,8 +7,8 @@ import {
   instructionsSchema,
   joinInstructions,
   type PluginConfiguration,
-  sandboxLists,
-  sandboxListsSchema,
+  sandboxSettings,
+  sandboxSettingsSchema,
 } from "./config.js";
 import { expandPath, within } from "./sandbox.js";
 
@@ -16,12 +16,12 @@ import { expandPath, within } from "./sandbox.js";
 export const projectConfigPath = join(".opencode", "sandbox-reviewer.jsonc");
 
 const projectConfigurationSchema = z.strictObject({
-  sandbox: z.optional(sandboxListsSchema),
+  sandbox: z.optional(sandboxSettingsSchema),
   reviewer: z.optional(z.strictObject({ instructions: z.optional(instructionsSchema) })),
 });
 
 export type ProjectConfiguration = {
-  /** What the project adds to the global sandbox lists, paths absolute. */
+  /** What the project adds to the global sandbox settings, paths absolute. */
   sandbox: PluginConfiguration["sandbox"];
   /** The project's review policy, replacing the configured or default one. */
   instructions?: string;
@@ -29,7 +29,7 @@ export type ProjectConfiguration = {
   warning?: string;
 };
 
-const empty = sandboxLists(undefined);
+const empty = sandboxSettings(undefined);
 
 /**
  * The project's `.opencode/sandbox-reviewer.jsonc`, read only when the project
@@ -82,11 +82,12 @@ export async function loadProjectConfiguration(input: {
   if (!result.success) return invalid(result.error.message.replaceAll(/\s+/g, " "));
   const expand = (path: string) =>
     expandPath({ path, home: input.home, directory: input.directory });
-  const lists = sandboxLists(result.data.sandbox);
+  const settings = sandboxSettings(result.data.sandbox);
   const sandbox = {
-    allowWrite: lists.allowWrite.map(expand),
-    denyWrite: lists.denyWrite.map(expand),
-    allowedDomains: lists.allowedDomains,
+    allowWrite: settings.allowWrite.map(expand),
+    denyWrite: settings.denyWrite.map(expand),
+    allowedDomains: settings.allowedDomains,
+    gpu: settings.gpu,
   };
   let instructions: string | undefined;
   try {

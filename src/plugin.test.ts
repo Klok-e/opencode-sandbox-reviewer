@@ -137,7 +137,12 @@ function askEvent(overrides: Record<string, unknown> = {}) {
 
 describe("sandbox reviewer plugin", () => {
   it("starts the sandbox with the configured access before registering hooks", async () => {
-    const configuration = { allowWrite: ["cache"], denyWrite: [], allowedDomains: ["example.org"] };
+    const configuration = {
+      allowWrite: ["cache"],
+      denyWrite: [],
+      allowedDomains: ["example.org"],
+      gpu: false,
+    };
     const host = fixture({ options: { sandbox: configuration } });
     await host.setup();
     expect(host.sandbox.start).toHaveBeenCalledExactlyOnceWith({ configuration });
@@ -201,7 +206,7 @@ describe("sandbox reviewer plugin", () => {
       cwd: join(host.directory, "nested"),
       shell,
       directory: host.directory,
-      configuration: { allowWrite: [], denyWrite: [], allowedDomains: [] },
+      configuration: { allowWrite: [], denyWrite: [], allowedDomains: [], gpu: false },
       commandDomains: [],
     });
     expect(host.assert).not.toHaveBeenCalled();
@@ -213,9 +218,14 @@ describe("sandbox reviewer plugin", () => {
     mkdirSync(join(directory, ".opencode"));
     writeFileSync(
       join(directory, ".opencode", "sandbox-reviewer.jsonc"),
-      '{ "sandbox": { "allowWrite": ["out"], "denyWrite": ["out/keep"], "allowedDomains": ["crates.io"] } }',
+      '{ "sandbox": { "allowWrite": ["out"], "denyWrite": ["out/keep"], "allowedDomains": ["crates.io"], "gpu": true } }',
     );
-    const global = { allowWrite: ["/g"], denyWrite: [], allowedDomains: ["example.org"] };
+    const global = {
+      allowWrite: ["/g"],
+      denyWrite: [],
+      allowedDomains: ["example.org"],
+      gpu: false,
+    };
     const host = fixture({
       directory,
       options: { sandbox: global, trustedProjects: [dirname(directory)] },
@@ -225,6 +235,9 @@ describe("sandbox reviewer plugin", () => {
     expect(host.sandbox.checkDomains).toHaveBeenCalledExactlyOnceWith(["crates.io"]);
     expect(host.tool.description).toContain(`also make writable: ${join(directory, "out")}.`);
     expect(host.tool.description).toContain("Network access is limited to example.org, crates.io.");
+    expect(host.tool.description).toContain(
+      "The GPU render nodes (/dev/dri/renderD*) are available",
+    );
 
     await host.before(shellCall());
     await host.shellBefore({ command, cwd: directory, shell });
@@ -234,9 +247,30 @@ describe("sandbox reviewer plugin", () => {
           allowWrite: ["/g", join(directory, "out")],
           denyWrite: [join(directory, "out", "keep")],
           allowedDomains: ["example.org"],
+          gpu: true,
         },
         commandDomains: ["crates.io"],
       }),
+    );
+  });
+
+  it("keeps a global gpu on when a trusted project turns it off", async () => {
+    const directory = testProjectDirectory();
+    onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+    mkdirSync(join(directory, ".opencode"));
+    writeFileSync(
+      join(directory, ".opencode", "sandbox-reviewer.jsonc"),
+      '{ "sandbox": { "gpu": false } }',
+    );
+    const host = fixture({
+      directory,
+      options: { sandbox: { gpu: true }, trustedProjects: [dirname(directory)] },
+    });
+    await host.setup();
+    await host.before(shellCall());
+    await host.shellBefore({ command, cwd: directory, shell });
+    expect(host.sandbox.wrap).toHaveBeenCalledWith(
+      expect.objectContaining({ configuration: expect.objectContaining({ gpu: true }) }),
     );
   });
 
@@ -284,7 +318,7 @@ describe("sandbox reviewer plugin", () => {
     await host.shellBefore({ command, cwd: directory, shell });
     expect(host.sandbox.wrap).toHaveBeenCalledWith(
       expect.objectContaining({
-        configuration: { allowWrite: [], denyWrite: [], allowedDomains: [] },
+        configuration: { allowWrite: [], denyWrite: [], allowedDomains: [], gpu: false },
         commandDomains: [],
       }),
     );

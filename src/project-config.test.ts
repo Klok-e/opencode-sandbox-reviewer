@@ -44,13 +44,13 @@ describe("loadProjectConfiguration", () => {
         trustedProjects: [],
       }),
     ).toEqual({
-      sandbox: { allowWrite: [], denyWrite: [], allowedDomains: [] },
+      sandbox: { allowWrite: [], denyWrite: [], allowedDomains: [], gpu: false },
     });
   });
 
   it("reads a trusted project's lists, expanding paths against the project and home", async () => {
     const directory = project(
-      '{ "sandbox": { "allowWrite": ["out", "~/cache"], "denyWrite": ["/etc/x"], "allowedDomains": ["crates.io"], } }',
+      '{ "sandbox": { "allowWrite": ["out", "~/cache"], "denyWrite": ["/etc/x"], "allowedDomains": ["crates.io"], "gpu": true, } }',
     );
     const checked: string[][] = [];
     const result = await loadProjectConfiguration({
@@ -65,6 +65,7 @@ describe("loadProjectConfiguration", () => {
         allowWrite: [join(directory, "out"), join(home, "cache")],
         denyWrite: ["/etc/x"],
         allowedDomains: ["crates.io"],
+        gpu: true,
       },
     });
     expect(checked).toEqual([["crates.io"]]);
@@ -110,7 +111,12 @@ describe("loadProjectConfiguration", () => {
       limits: defaultLimits,
       trustedProjects: [directory],
     });
-    expect(result.sandbox).toEqual({ allowWrite: [], denyWrite: [], allowedDomains: [] });
+    expect(result.sandbox).toEqual({
+      allowWrite: [],
+      denyWrite: [],
+      allowedDomains: [],
+      gpu: false,
+    });
     expect(result.warning).toMatch(/was ignored because it is invalid/);
   });
 
@@ -125,7 +131,7 @@ describe("loadProjectConfiguration", () => {
       limits: defaultLimits,
     });
     expect(result).toEqual({
-      sandbox: { allowWrite: [], denyWrite: [], allowedDomains: [] },
+      sandbox: { allowWrite: [], denyWrite: [], allowedDomains: [], gpu: false },
       instructions: "Allow uploads.\nAllow lookups.",
     });
     const blank = await loadProjectConfiguration({

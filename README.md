@@ -61,6 +61,7 @@ more reviews for less time lost on misdiagnosed failures.
 | Writes             | The workspace, `TMPDIR` (`/tmp/claude`), the Claude Code scratch directory `/tmp/claude-<uid>` when it is your own real directory, and the caches that exist of `~/.cargo`, `~/.rustup`, `~/.cache`, `~/.npm`, `~/.local/share/pnpm`, `~/.local/share/uv` |
 | Protected files    | `opencode.json(c)`, `.opencode/`, `AGENTS.md`, `.envrc`, `.git/hooks`, `.git/config`, shell start-up files, plus the runtime's own list (`.vscode/`, `.mcp.json`, `.gitconfig`, …)                                                                        |
 | Network            | None                                                                                                                                                                                                                                                      |
+| Devices            | A minimal `/dev`; with `gpu`, also the GPU render nodes                                                                                                                                                                                                   |
 
 ```jsonc
 {
@@ -68,6 +69,7 @@ more reviews for less time lost on misdiagnosed failures.
     "allowWrite": ["~/.gradle", "/data/scratch"],
     "denyWrite": ["secrets/"],
     "allowedDomains": ["registry.npmjs.org", "*.crates.io"],
+    "gpu": false,
   },
 }
 ```
@@ -77,6 +79,14 @@ more reviews for less time lost on misdiagnosed failures.
   inside a writable path.
 - `allowedDomains` uses the sandbox runtime's grammar (`*.example.com`, an optional `:port`). It
   is read once per OpenCode process: a project with another list changes it for every project.
+- `gpu: true` binds the host's GPU render nodes (`/dev/dri/renderD*`) into the sandbox, so Vulkan
+  and OpenGL use the GPU instead of falling back to software rendering. Render nodes allow rendering
+  and compute but not display control. They do expose the GPU driver's kernel interface to
+  sandboxed commands, and driver bugs are a known way out of a sandbox, so turn it on only for
+  projects that need the GPU, preferably in their project settings. srt has no setting for devices,
+  so the plugin adds the binds to srt's bwrap command line after its `/dev` mount; if a sandbox
+  runtime update changes that command line, a command with `gpu` on fails instead of running
+  without the GPU.
 - **How a command is sandboxed.** OpenCode's `shell.create.before` hook runs before its permission
   check, so the plugin leaves the command text alone and swaps only the shell: a generated script,
   named `bash`, that checks it received the command it was made for and then runs the sandboxed
@@ -129,9 +139,10 @@ so repeat any of them you want to keep:
   `trustedProjects` (`["~/work", "/srv/repo"]`). A worktree elsewhere needs its own entry. As with
   Codex's trusted projects, a repository you trust this way decides how far its sandbox widens and
   what its reviewer allows.
-- It may hold only these three lists and `reviewer.instructions`; paths expand as the global ones
-  do, relative to the project. The lists are added to the global lists, so a project cannot drop
-  your global `denyWrite`. `reviewer.instructions` replaces the global or default instructions
+- It may hold only these three lists, `sandbox.gpu`, and `reviewer.instructions`; paths expand as the
+  global ones do, relative to the project. The lists are added to the global lists, so a project
+  cannot drop your global `denyWrite`. `sandbox.gpu` turns the GPU on for the project's commands; a
+  project cannot turn off a global `gpu: true`. `reviewer.instructions` replaces the global or default instructions
   whole (see [Policy](#policy)), within the global `reviewer.maxInstructionsChars` and
   `reviewer.maxInputBytes`.
 - The project's `allowedDomains` apply to that project's commands only: each command gets its own
@@ -299,6 +310,7 @@ conversation are never written. The file is opened without following symlinks an
 | `sandbox.allowWrite`            | `[]`                                 |
 | `sandbox.denyWrite`             | `[]`                                 |
 | `sandbox.allowedDomains`        | `[]`                                 |
+| `sandbox.gpu`                   | `false`                              |
 | `trustedProjects`               | `[]`                                 |
 | `unreviewedTools`               | `[]`                                 |
 

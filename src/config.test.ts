@@ -19,7 +19,7 @@ describe("parsePluginConfiguration", () => {
         maxReviewAttempts: 1,
         redact: { enabled: true, patterns: [] },
       },
-      sandbox: { allowWrite: [], denyWrite: [], allowedDomains: [] },
+      sandbox: { allowWrite: [], denyWrite: [], allowedDomains: [], gpu: false },
       trustedProjects: [],
       unreviewedTools: [],
     });
@@ -47,6 +47,7 @@ describe("parsePluginConfiguration", () => {
         allowWrite: ["~/cache"],
         denyWrite: ["settings.json"],
         allowedDomains: ["example.org"],
+        gpu: true,
       },
       trustedProjects: ["~", "~/work", "/srv/repo"],
       unreviewedTools: ["deepwiki_*", "context-7.resolve"],
