@@ -1,7 +1,7 @@
 import { AuditingReviewer, createAuditLogger } from "./audit.js";
 import { CodexReviewer } from "./codex-reviewer.js";
 import { ConcurrencyLimitedReviewer } from "./concurrency-limit.js";
-import { createPlugin } from "./plugin.js";
+import { createPlugin, createSharedReviewCounter, type SharedReviewCounter } from "./plugin.js";
 import { RedactingReviewer } from "./redaction.js";
 import { RetryingReviewer } from "./retrying-reviewer.js";
 import type { Reviewer } from "./reviewer.js";
@@ -39,6 +39,18 @@ const createReviewer: PluginDependencies["createReviewer"] = (input) => {
 };
 
 /**
+ * The review counter of the whole server process, which may load this module
+ * once per project, so a session's counts keep one owner. The key names the
+ * counter's version, so a reload with another shape starts a new one.
+ */
+function processReviewCounter(): SharedReviewCounter {
+  const key = Symbol.for("opencode-sandbox-reviewer.review-counter.v1");
+  const holder = globalThis as { [key]?: SharedReviewCounter };
+  holder[key] ??= createSharedReviewCounter();
+  return holder[key];
+}
+
+/**
  * The OpenCode `id` + `setup` plugin definition. `Plugin.define()` from
  * `@opencode/plugin` is an identity function, so the definition is spelled out
  * here to keep the package free of that runtime import.
@@ -49,6 +61,7 @@ export function createSandboxReviewerPlugin(
   return createPlugin({
     createReviewer,
     sandbox: createSandboxDriver(),
+    reviewCounts: processReviewCounter(),
     ...input.dependencies,
   });
 }

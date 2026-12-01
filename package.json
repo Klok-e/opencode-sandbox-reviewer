@@ -33,7 +33,8 @@
         "types": "./dist/index.d.cts",
         "default": "./dist/index.cjs"
       }
-    }
+    },
+    "./gui-experimental": "./dist/gui-experimental.cjs"
   },
   "main": "dist/index.cjs",
   "module": "dist/index.js",
@@ -42,7 +43,7 @@
     "dist"
   ],
   "scripts": {
-    "build": "vp pack",
+    "build": "vp pack && vp build --config vite.gui.config.ts",
     "check": "vp check --deny-warnings && pnpm run typecheck",
     "cicheck": "pnpm run cicheck:code && pnpm run cicheck:content",
     "cicheck:code": "pnpm run check && pnpm run test",
@@ -80,8 +81,10 @@
     "oxfmt": "0.79.0",
     "oxlint": "1.94.0",
     "secretlint": "14.0.1",
+    "solid-js": "1.9.17",
     "sort-package-json": "4.1.0",
     "typescript": "7.0.2",
+    "vite-plugin-solid": "2.11.17",
     "vite-plus": "1.6.0",
     "vitest": "5.1.0"
   },

@@ -5,7 +5,7 @@ import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 
 import { externalToolAction, protectedEditAction } from "./edit-guard.js";
 import type { RunGit } from "./git-status.js";
-import { createPlugin, unsandboxedAction } from "./plugin.js";
+import { createPlugin, createSharedReviewCounter, unsandboxedAction } from "./plugin.js";
 import type { Reviewer } from "./reviewer.js";
 import type { SandboxDriver } from "./sandbox.js";
 import { testProjectDirectory } from "./test-directory.js";
@@ -32,6 +32,7 @@ function createContext(
   });
   const load = vi.fn(async (): Promise<unknown[]> => [{ type: "user", text: "Run the tests" }]);
   const assert = vi.fn(async (_request: Record<string, unknown>) => {});
+  const emitted = vi.fn(async (_name: string, _data: Record<string, unknown>) => {});
   const context = {
     options: input.options ?? {},
     location: { directory: input.directory ?? join(process.cwd(), "workspace") },
@@ -51,17 +52,23 @@ function createContext(
     },
     shell: { hook: register("shell") },
     permission: { hook: register("permission"), assert },
+    storage: { get: vi.fn(async () => undefined), set: vi.fn(async () => undefined) },
+    rpc: { register: vi.fn(async () => ({ events: { emit: emitted } })) },
   };
   const emit = async (event: { name: string; data: Record<string, unknown> }) => {
     const hook = hooks.get(event.name);
     if (hook === undefined) throw new Error(`Missing hook: ${event.name}`);
     await hook(event.data);
   };
-  return { context, emit, tool, fields, field, annotate, mapFields, load, assert };
+  return { context, emit, tool, fields, field, annotate, mapFields, load, assert, emitted };
 }
 
 function fixture(
-  input: Parameters<typeof createContext>[0] & { runGit?: RunGit; home?: string } = {},
+  input: Parameters<typeof createContext>[0] & {
+    runGit?: RunGit;
+    home?: string;
+    reviewCounts?: ReturnType<typeof createSharedReviewCounter>;
+  } = {},
 ) {
   const host = createContext(input);
   const callEnded = vi.fn(async (): Promise<string[]> => []);
@@ -78,6 +85,7 @@ function fixture(
     sandbox,
     ...(input.runGit === undefined ? {} : { runGit: input.runGit }),
     ...(input.home === undefined ? {} : { home: input.home }),
+    ...(input.reviewCounts === undefined ? {} : { reviewCounts: input.reviewCounts }),
   });
   return {
     ...host,
@@ -342,6 +350,65 @@ describe("sandbox reviewer plugin", () => {
     expect(host.assert).toHaveBeenLastCalledWith(
       expect.objectContaining({ action: protectedEditAction }),
     );
+  });
+
+  it("counts each review for the session and serves the counts over RPC", async () => {
+    const host = fixture();
+    await host.setup();
+    host.review.mockResolvedValueOnce({ verdict: "deny", reason: "no" });
+    await host.evaluate(askEvent({ source: undefined }));
+    await host.evaluate(askEvent({ source: undefined }));
+    await vi.waitFor(() => expect(host.emitted).toHaveBeenCalledTimes(2));
+    expect(host.emitted).toHaveBeenLastCalledWith("counted", {
+      sessionID: "session-1",
+      reviewed: 2,
+      denied: 1,
+    });
+    const [, handlers] = host.context.rpc.register.mock.calls[0] as unknown as [
+      unknown,
+      { counts(input: unknown): Promise<unknown> },
+    ];
+    expect(await handlers.counts({ sessionID: "session-1" })).toEqual({ reviewed: 2, denied: 1 });
+  });
+
+  it("shares one counter between project instances of the plugin", async () => {
+    const reviewCounts = createSharedReviewCounter();
+    const first = fixture({ reviewCounts });
+    const second = fixture({ reviewCounts });
+    await first.setup();
+    await second.setup();
+    await first.evaluate(askEvent({ source: undefined }));
+    await second.evaluate(askEvent({ source: undefined }));
+    await vi.waitFor(async () =>
+      expect(await reviewCounts.counter.get("session-1")).toEqual({ reviewed: 2, denied: 0 }),
+    );
+    // Events go out once each, through the newest registration.
+    expect(first.emitted).not.toHaveBeenCalled();
+    expect(second.emitted).toHaveBeenCalledTimes(2);
+  });
+
+  it("counts a subagent's review for its root once a failing lookup recovers", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout"] });
+    onTestFinished(() => void vi.useRealTimers());
+    const reviewCounts = createSharedReviewCounter();
+    const host = fixture({ reviewCounts });
+    let broken = true;
+    const get = host.context.session.get as unknown as ReturnType<typeof vi.fn>;
+    get.mockImplementation(async (input: { sessionID: string }) => {
+      if (broken) throw new Error("store unavailable");
+      return input.sessionID === "child" ? { id: "child", parentID: "root" } : { id: "root" };
+    });
+    await host.setup();
+    await host.evaluate(askEvent({ sessionID: "child", source: undefined }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await reviewCounts.counter.get("child")).toEqual({ reviewed: 1, denied: 0 });
+    expect(await reviewCounts.counter.get("root")).toEqual({ reviewed: 0, denied: 0 });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await reviewCounts.counter.get("root")).toEqual({ reviewed: 0, denied: 0 });
+    broken = false;
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(await reviewCounts.counter.get("root")).toEqual({ reviewed: 1, denied: 0 });
+    expect(await reviewCounts.counter.get("child")).toEqual({ reviewed: 1, denied: 0 });
   });
 
   it("denies a protected edit with a pointer to the user", async () => {

@@ -20,7 +20,9 @@ import {
 import { discardsWork, gitStatus, type RunGit } from "./git-status.js";
 import { missingTarget, targetedPaths } from "./path-guard.js";
 import { loadProjectConfiguration, type ProjectConfiguration } from "./project-config.js";
+import { createReviewCounter } from "./review-counter.js";
 import { sanitizeReason } from "./reviewer.js";
+import { type ReviewCounts, ReviewCountsRpc } from "./rpc.js";
 import type { SandboxDriver } from "./sandbox.js";
 import {
   createIntentTracker,
@@ -171,9 +173,69 @@ type Ask = {
   readonly source?: { readonly type: string; readonly messageID: string; readonly id: string };
 };
 
+type CountedEvent = { sessionID: string } & ReviewCounts;
+
+/**
+ * The per-session review counter the GUI part shows, served over RPC. One
+ * counter serves every project's instance in the server process, so a
+ * session's counts have one owner; each instance registers the RPC, and an
+ * event goes out through the first registration that takes it. A failed
+ * registration leaves that instance's RPC unserved, never the plugin unloaded.
+ */
+export type SharedReviewCounter = ReturnType<typeof createSharedReviewCounter>;
+
+export function createSharedReviewCounter() {
+  let storage: Plugin.Context["storage"] | undefined;
+  const emitters = new Set<(event: CountedEvent) => Promise<void>>();
+  const counter = createReviewCounter({
+    storage: {
+      get: async (key) => storage?.get(key),
+      set: async (key, value) => storage?.set(key, value),
+    },
+    emit: async (event) => {
+      // Newest first: an instance that went away may drop events without failing.
+      for (const emit of [...emitters].toReversed()) {
+        try {
+          await emit(event);
+          return;
+        } catch {
+          // A registration of an instance that went away.
+          emitters.delete(emit);
+        }
+      }
+    },
+  });
+  return {
+    counter,
+    register: async (context: Plugin.Context) => {
+      // The newest instance's: an earlier one's may be gone after a reload.
+      storage = context.storage;
+      try {
+        const registration = await context.rpc.register(ReviewCountsRpc, {
+          counts: async (input) => counter.get((input as { sessionID: string }).sessionID),
+        });
+        emitters.add((event) => registration.events.emit("counted", event));
+      } catch (error) {
+        process.stderr.write(
+          `${pluginID}: the review counter is unavailable: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
+      }
+    },
+  };
+}
+
+/** When a failed root lookup is tried again, so the root still gets the count. */
+const rootRetryDelaysMs = [5_000, 30_000, 120_000];
+
 export function createPlugin(
-  dependencies: PluginDependencies & { sandbox: SandboxDriver; runGit?: RunGit; home?: string },
+  dependencies: PluginDependencies & {
+    sandbox: SandboxDriver;
+    runGit?: RunGit;
+    home?: string;
+    reviewCounts?: SharedReviewCounter;
+  },
 ): Plugin.Plugin {
+  const reviewCounts = dependencies.reviewCounts ?? createSharedReviewCounter();
   return {
     id: pluginID,
     setup: async (context) => {
@@ -211,12 +273,30 @@ export function createPlugin(
         });
       // Subagent (child) sessions are prompted by the parent agent, not by the
       // person, so the person's intent is read from the root session.
-      const tracker = createIntentTracker({
-        rootSession: createRootSessionResolver(async (sessionID) =>
-          parentIdentifier(await context.session.get({ sessionID })),
-        ),
-        conversation,
-      });
+      const rootSession = createRootSessionResolver(async (sessionID) =>
+        parentIdentifier(await context.session.get({ sessionID })),
+      );
+      const tracker = createIntentTracker({ rootSession, conversation });
+      await reviewCounts.register(context);
+      // The requesting session is counted at once; its root once the lookup
+      // succeeds, which a slow or failing session store can delay.
+      const countReview = async (input: { sessionID: string; denied: boolean }) => {
+        const { counter } = reviewCounts;
+        const root = await rootSession(input.sessionID);
+        await counter.record({
+          sessionIDs: root === undefined ? [input.sessionID] : [input.sessionID, root],
+          denied: input.denied,
+        });
+        if (root !== undefined) return;
+        for (const delay of rootRetryDelaysMs) {
+          await new Promise((done) => setTimeout(done, delay).unref());
+          const late = await rootSession(input.sessionID);
+          if (late === undefined) continue;
+          if (late !== input.sessionID)
+            await counter.record({ sessionIDs: [late], denied: input.denied });
+          return;
+        }
+      };
       /** What the requesting session itself did, from its own history. */
       const toolCalls = async (sessionID: string): Promise<ToolCallContext> => {
         try {
@@ -297,6 +377,7 @@ export function createPlugin(
             },
           }),
         );
+        void countReview({ sessionID: ask.sessionID, denied: outcome.kind !== "allow" });
         if (outcome.kind === "allow") return { effect: "allow", message: outcome.verdict.reason };
         return {
           effect: "deny",

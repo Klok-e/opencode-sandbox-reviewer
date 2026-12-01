@@ -234,6 +234,17 @@ turn it off with `reviewer.redact.enabled: false`. Codex can still read credenti
 - `nonexistentPath: "deny"` denies a `read`, `external_directory`, `grep` or `glob` request whose
   every target is missing, without a review.
 
+### Review counter in the desktop app
+
+The plugin's GUI part (`./gui-experimental`) shows `N reviewed · M denied` in the session header of
+OpenCode Desktop, once the session has had a review: every permission request the reviewer judged
+in that session and its subagent sessions, and how many it denied (a failed review counts as
+denied). Requests settled without a review, such as a sandboxed command's or one an OpenCode rule
+decides, are not counted. The counts are kept in the plugin's storage, so they survive a restart,
+and the server part serves them over the plugin's RPC (`opencode-sandbox-reviewer`, method
+`counts`, event `counted`). The desktop app loads the GUI part of plugins in the global
+`opencode.json(c)`; **Settings > Extensions > Plugins** can turn it off.
+
 ### Audit log
 
 ```jsonc
@@ -306,19 +317,19 @@ pnpm cicheck       # run everything CI runs
 
 ## Scripts
 
-| Script                 | Description                                                  |
-| ---------------------- | ------------------------------------------------------------ |
-| `pnpm build`           | Build the library (ESM + CJS, types) into `dist` (`vp pack`) |
-| `pnpm check`           | `vp check` (format, lint) + `typecheck`                      |
-| `pnpm cicheck`         | `cicheck:code` + `cicheck:content` — what CI runs            |
-| `pnpm cicheck:code`    | `check` + `test`                                             |
-| `pnpm cicheck:content` | `cspell` + `secretlint`                                      |
-| `pnpm fix`             | Auto-fix formatting and lint problems (`vp check --fix`)     |
-| `pnpm generate`        | Regenerate AI tool configs from `.rulesync/`                 |
-| `pnpm knip`            | Report unused files, exports, and dependencies               |
-| `pnpm test`            | Run the test suite (`vp test run`)                           |
-| `pnpm test:coverage`   | Run the test suite with coverage                             |
-| `pnpm typecheck`       | Type-check without emitting                                  |
+| Script                 | Description                                                                                                                         |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `pnpm build`           | Build the server part (ESM + CJS, types, `vp pack`) and the desktop GUI bundle (`vp build --config vite.gui.config.ts`) into `dist` |
+| `pnpm check`           | `vp check` (format, lint) + `typecheck`                                                                                             |
+| `pnpm cicheck`         | `cicheck:code` + `cicheck:content` — what CI runs                                                                                   |
+| `pnpm cicheck:code`    | `check` + `test`                                                                                                                    |
+| `pnpm cicheck:content` | `cspell` + `secretlint`                                                                                                             |
+| `pnpm fix`             | Auto-fix formatting and lint problems (`vp check --fix`)                                                                            |
+| `pnpm generate`        | Regenerate AI tool configs from `.rulesync/`                                                                                        |
+| `pnpm knip`            | Report unused files, exports, and dependencies                                                                                      |
+| `pnpm test`            | Run the test suite (`vp test run`)                                                                                                  |
+| `pnpm test:coverage`   | Run the test suite with coverage                                                                                                    |
+| `pnpm typecheck`       | Type-check without emitting                                                                                                         |
 
 ## mise tasks
 
