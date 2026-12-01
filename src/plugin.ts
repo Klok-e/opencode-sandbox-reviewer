@@ -10,7 +10,13 @@ import {
   toolCallsFromMessages,
 } from "./conversation.js";
 import type { LivePrompt, ToolCallContext } from "./conversation.js";
-import { protectedEditAction, protectedTargets, writtenPaths } from "./edit-guard.js";
+import {
+  createToolReviewCheck,
+  externalToolAction,
+  protectedEditAction,
+  protectedTargets,
+  writtenPaths,
+} from "./edit-guard.js";
 import { discardsWork, gitStatus, type RunGit } from "./git-status.js";
 import { missingTarget, targetedPaths } from "./path-guard.js";
 import { loadProjectConfiguration, type ProjectConfiguration } from "./project-config.js";
@@ -28,6 +34,9 @@ const pluginID = "opencode-sandbox-reviewer";
 
 /** The permission action a request to run a command outside the sandbox asks for. */
 export const unsandboxedAction = "shell_unsandboxed";
+
+/** Actions the plugin raises itself, reviewed even under an allow rule. */
+const alwaysReviewed = new Set([unsandboxedAction, protectedEditAction, externalToolAction]);
 
 /**
  * The reason as an inert quoted span. A reason is model output, so one
@@ -299,11 +308,15 @@ export function createPlugin(
       };
 
       const guardsMissingPath = configuration.nonexistentPath === "deny";
+      const needsToolReview = createToolReviewCheck({
+        unreviewedTools: configuration.unreviewedTools,
+        registry: () => context.tool.list(),
+      });
 
       await context.permission.hook("evaluate", async (event) => {
         // A request to leave the sandbox, or to edit a protected file, is
         // always reviewed unless a rule denies it.
-        if (event.action === unsandboxedAction || event.action === protectedEditAction) {
+        if (alwaysReviewed.has(event.action)) {
           if (event.effect === "deny") return;
           Object.assign(event, await settleAsk(event));
           return;
@@ -349,18 +362,19 @@ export function createPlugin(
         if (event.tool !== "shell") {
           // File tools write the workspace without asking, and a protected
           // file there changes what runs outside the sandbox.
-          const targets = await protectedTargets({
-            directory,
-            paths: writtenPaths({ tool: event.tool, input: event.input }),
-          });
-          if (targets.length === 0) return;
+          // Other tools, MCP tools among them, do not ask by default, so each
+          // call is reviewed unless the user listed it.
+          const paths = writtenPaths({ tool: event.tool, input: event.input });
+          const targets = paths.length === 0 ? [] : await protectedTargets({ directory, paths });
+          const external = await needsToolReview(event.tool);
+          if (targets.length === 0 && !external) return;
           await context.permission.assert({
             sessionID: event.sessionID,
             agent: event.agent,
-            action: protectedEditAction,
-            resources: targets,
+            action: targets.length > 0 ? protectedEditAction : externalToolAction,
+            resources: targets.length > 0 ? targets : [event.tool],
             // Whole: a change past a cut would go unreviewed. One too large
-            // for a review fails it, which denies the edit.
+            // for a review fails it, which denies the call.
             metadata: { tool: event.tool, input: event.input },
             source: { type: "tool", messageID: event.messageID, id: event.id },
           });

@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 
 import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 
-import { protectedEditAction } from "./edit-guard.js";
+import { externalToolAction, protectedEditAction } from "./edit-guard.js";
 import type { RunGit } from "./git-status.js";
 import { createPlugin, unsandboxedAction } from "./plugin.js";
 import type { Reviewer } from "./reviewer.js";
@@ -42,6 +42,9 @@ function createContext(
     },
     tool: {
       hook: register("tool"),
+      list: vi.fn(async () =>
+        ["shell", "read", "edit", "write", "patch", "webfetch"].map((id) => ({ id })),
+      ),
       transform: vi.fn(async (transform: (editor: { update: typeof update }) => void) =>
         transform({ update }),
       ),
@@ -300,6 +303,44 @@ describe("sandbox reviewer plugin", () => {
     await expect(edit("patch", { patchText })).rejects.toBe(error);
     expect(host.assert).toHaveBeenLastCalledWith(
       expect.objectContaining({ resources: [join(host.directory, "AGENTS.md")] }),
+    );
+  });
+
+  it("reviews every call of an unlisted tool and skips listed ones", async () => {
+    const host = fixture({ options: { unreviewedTools: ["deepwiki_*"] } });
+    await host.setup();
+    const call = (tool: string, input: Record<string, unknown>) =>
+      host.before({
+        sessionID: "session-1",
+        agent: "build",
+        messageID: "msg-1",
+        id: "call-1",
+        tool,
+        input,
+      });
+    await call("deepwiki_ask_wiki_question", { question: "q" });
+    await call("webfetch", { url: "https://example.org" });
+    expect(host.assert).not.toHaveBeenCalled();
+
+    host.assert.mockImplementationOnce(async (request) => {
+      const event = { ...request, effect: "allow" };
+      await host.evaluate(event);
+      expect(event).toMatchObject({ effect: "allow", message: "reviewed" });
+    });
+    await call("browser_click", { tabID: "t", selector: "#send" });
+    expect(host.assert).toHaveBeenCalledExactlyOnceWith({
+      sessionID: "session-1",
+      agent: "build",
+      action: externalToolAction,
+      resources: ["browser_click"],
+      metadata: { tool: "browser_click", input: { tabID: "t", selector: "#send" } },
+      source,
+    });
+    expect(host.review).toHaveBeenCalledOnce();
+
+    await call("deepwiki_write", { path: "AGENTS.md" });
+    expect(host.assert).toHaveBeenLastCalledWith(
+      expect.objectContaining({ action: protectedEditAction }),
     );
   });
 

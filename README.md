@@ -103,8 +103,8 @@ more reviews for less time lost on misdiagnosed failures.
   the command's.
 
 What is not sandboxed: commands you run yourself, OpenCode's own tools (`edit`, `write`, `read`, web
-fetches, MCP tools), and shell commands Code Mode starts. Their permission requests are reviewed
-instead.
+fetches), MCP tools, and shell commands Code Mode starts. Their permission requests, and every call of
+a tool outside OpenCode's built-ins, are reviewed instead.
 
 ### Project settings
 
@@ -146,6 +146,22 @@ allows a change you asked for and denies one that widens the agent's own permiss
 plugins on its own initiative. An input too large for a review fails it, which denies the edit.
 Paths are matched after following symlinks, the protected paths' own included, as far as they
 exist.
+
+### Calls of other tools
+
+OpenCode does not ask before MCP tools and other plugins' tools run, so the plugin raises an
+`external_tool` permission request for every call of a tool that is not one of OpenCode's built-ins
+(`shell`, `read`, `edit`, `write`, `patch`, `grep`, `glob`, `webfetch`, `execute`, …). It carries the
+tool's name and whole input and is always reviewed unless an OpenCode rule denies it. Calls Code Mode
+makes inside `execute` are covered too: each passes through the tool hooks under its own name. An MCP
+tool is named `<server>_<tool>`. Tools you trust skip the review through `unreviewedTools`, where `*`
+matches any run of characters:
+
+```jsonc
+{ "unreviewedTools": ["deepwiki_*", "quota_status"] }
+```
+
+A listed tool's call that names a protected workspace file is still reviewed as `protected_edit`.
 
 ## The reviewer
 
@@ -252,6 +268,7 @@ conversation are never written. The file is opened without following symlinks an
 | `sandbox.denyWrite`             | `[]`                                 |
 | `sandbox.allowedDomains`        | `[]`                                 |
 | `trustedProjects`               | `[]`                                 |
+| `unreviewedTools`               | `[]`                                 |
 
 Unknown options are rejected, so a misspelled one fails at startup instead of being ignored.
 

@@ -40,6 +40,8 @@ export type PluginConfiguration = {
    * each covering the folders under it; `~` is the home directory.
    */
   trustedProjects: string[];
+  /** Names of tools outside OpenCode's built-ins whose calls skip the review; `*` matches any run. */
+  unreviewedTools: string[];
 };
 
 /**
@@ -75,6 +77,9 @@ export const sandboxListsSchema = z.strictObject({
 });
 
 const pluginConfigurationSchema = z.strictObject({
+  unreviewedTools: z.optional(
+    z.array(z.string().check(z.regex(/^[\w.*-]+$/))).check(z.maxLength(200)),
+  ),
   trustedProjects: z.optional(
     z
       .array(
@@ -149,6 +154,7 @@ export function parsePluginConfiguration(input: { options: unknown }): PluginCon
     },
     sandbox: sandboxLists(options.sandbox),
     trustedProjects: options.trustedProjects ?? [],
+    unreviewedTools: options.unreviewedTools ?? [],
   };
 }
 

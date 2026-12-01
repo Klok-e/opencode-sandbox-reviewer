@@ -3,7 +3,7 @@ import { join } from "node:path";
 
 import { describe, expect, it, onTestFinished } from "vite-plus/test";
 
-import { protectedTargets, writtenPaths } from "./edit-guard.js";
+import { createToolReviewCheck, protectedTargets, writtenPaths } from "./edit-guard.js";
 import { testProjectDirectory } from "./test-directory.js";
 
 describe("writtenPaths", () => {
@@ -38,6 +38,52 @@ describe("writtenPaths", () => {
       ".opencode/a.ts",
     ]);
     expect(writtenPaths({ tool: "apply_patch", input: { input: patchText } })).toHaveLength(4);
+  });
+});
+
+async function registry() {
+  return [
+    { id: "shell" },
+    { id: "edit" },
+    { id: "webfetch" },
+    { id: "apply_patch", options: { namespace: "apply" } },
+  ];
+}
+
+describe("createToolReviewCheck", () => {
+  it("reviews every tool but the built-ins and the listed names", async () => {
+    const needsReview = createToolReviewCheck({
+      unreviewedTools: ["deepwiki_*", "docs_read"],
+      registry,
+    });
+    for (const tool of [
+      "shell",
+      "edit",
+      "execute",
+      "webfetch",
+      "deepwiki_ask_wiki_question",
+      "docs_read",
+    ]) {
+      expect(await needsReview(tool)).toBe(false);
+    }
+    for (const tool of ["browser_click", "docs_read_all", "other_deepwiki_ask", "deepwiki"]) {
+      expect(await needsReview(tool)).toBe(true);
+    }
+    expect(await createToolReviewCheck({ unreviewedTools: ["a.b"], registry })("aXb")).toBe(true);
+  });
+
+  it("reviews a built-in name an MCP tool took over, or any when the registry cannot be listed", async () => {
+    const needsReview = createToolReviewCheck({ unreviewedTools: [], registry });
+    expect(await needsReview("apply_patch")).toBe(true);
+    // Unlisted built-ins, such as Code Mode's execute, are still built-ins.
+    expect(await needsReview("todowrite")).toBe(false);
+    const broken = createToolReviewCheck({
+      unreviewedTools: [],
+      registry: async () => {
+        throw new Error("unavailable");
+      },
+    });
+    expect(await broken("edit")).toBe(true);
   });
 });
 

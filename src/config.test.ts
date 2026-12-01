@@ -19,6 +19,7 @@ describe("parsePluginConfiguration", () => {
       },
       sandbox: { allowWrite: [], denyWrite: [], allowedDomains: [] },
       trustedProjects: [],
+      unreviewedTools: [],
     });
   });
 
@@ -46,6 +47,7 @@ describe("parsePluginConfiguration", () => {
         allowedDomains: ["example.org"],
       },
       trustedProjects: ["~", "~/work", "/srv/repo"],
+      unreviewedTools: ["deepwiki_*", "context-7.resolve"],
     };
     expect(parsePluginConfiguration({ options })).toEqual({
       ...options,
@@ -101,6 +103,10 @@ describe("parsePluginConfiguration", () => {
     ...["relative", "~user", ""].map<[string, unknown]>((path) => [
       "trustedProjects",
       { trustedProjects: [path] },
+    ]),
+    ...["", "a b", "x/y"].map<[string, unknown]>((name) => [
+      "unreviewedTools",
+      { unreviewedTools: [name] },
     ]),
   ])("rejects invalid %s", (field, options) => {
     expect(() => parsePluginConfiguration({ options })).toThrow(`"${field.split(".").at(-1)}"`);

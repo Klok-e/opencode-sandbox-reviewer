@@ -13,6 +13,78 @@ const patchKeys = ["patchText", "patch_text", "patch", "input"];
 /** Paths named by `*** Add File:`, `*** Update File:`, `*** Delete File:` and `*** Move to:`. */
 const patchHeader = /^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/gm;
 
+/** The permission action a call of a tool outside OpenCode's built-ins and the allowlist asks for. */
+export const externalToolAction = "external_tool";
+
+/**
+ * OpenCode's built-in tools. Each either asks for its own permissions or is
+ * covered by the sandbox and the protected-path check; `execute` runs Code
+ * Mode, whose inner tool calls pass through the tool hooks on their own.
+ */
+const builtInTools = new Set([
+  "shell",
+  "read",
+  "edit",
+  "write",
+  "patch",
+  "apply_patch",
+  "multiedit",
+  "grep",
+  "glob",
+  "list",
+  "lsp",
+  "webfetch",
+  "websearch",
+  "question",
+  "skill",
+  "subagent",
+  "task",
+  "todowrite",
+  "todoread",
+  "execute",
+]);
+
+/** `*` matches any run of characters; everything else is literal. */
+function namePattern(pattern: string): RegExp {
+  return new RegExp(
+    `^${pattern
+      .split("*")
+      .map((part) => part.replaceAll(/[.+?^${}()|[\]\\]/g, "\\$&"))
+      .join(".*")}$`,
+  );
+}
+
+/** A registered tool as the host lists it; MCP tools carry their server as namespace. */
+export type RegisteredTool = {
+  readonly id: string;
+  readonly options?: { readonly namespace?: string };
+};
+
+/**
+ * Whether a call of `tool` needs a review of its own: every tool but the
+ * built-ins and those `unreviewedTools` names. An MCP tool is named
+ * `<server>_<tool>`, which can equal a built-in's name and replace it in the
+ * registry, so a built-in name counts only while no namespaced tool is
+ * registered under it. Some built-ins, `execute` among them, are not in the
+ * listed registry at all. A registry that cannot be read means a review.
+ */
+export function createToolReviewCheck(input: {
+  unreviewedTools: readonly string[];
+  registry: () => Promise<readonly RegisteredTool[]>;
+}): (tool: string) => Promise<boolean> {
+  const patterns = input.unreviewedTools.map(namePattern);
+  return async (tool) => {
+    if (patterns.some((pattern) => pattern.test(tool))) return false;
+    if (!builtInTools.has(tool)) return true;
+    try {
+      const registered = (await input.registry()).find((entry) => entry.id === tool);
+      return registered?.options?.namespace !== undefined;
+    } catch {
+      return true;
+    }
+  };
+}
+
 /** OpenCode's tools that only read; every other tool may write the paths it names. */
 const readOnlyTools = new Set(["read", "grep", "glob", "list", "lsp"]);
 
