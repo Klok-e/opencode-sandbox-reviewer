@@ -5,7 +5,12 @@ import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 
 import { externalToolAction, protectedEditAction } from "./edit-guard.js";
 import type { RunGit } from "./git-status.js";
-import { createPlugin, createSharedReviewCounter, unsandboxedAction } from "./plugin.js";
+import {
+  createPlugin,
+  createSharedPrompts,
+  createSharedReviewCounter,
+  unsandboxedAction,
+} from "./plugin.js";
 import type { Reviewer } from "./reviewer.js";
 import type { SandboxDriver } from "./sandbox.js";
 import { testProjectDirectory } from "./test-directory.js";
@@ -68,6 +73,7 @@ function fixture(
     runGit?: RunGit;
     home?: string;
     reviewCounts?: ReturnType<typeof createSharedReviewCounter>;
+    prompts?: ReturnType<typeof createSharedPrompts>;
   } = {},
 ) {
   const host = createContext(input);
@@ -86,6 +92,7 @@ function fixture(
     ...(input.runGit === undefined ? {} : { runGit: input.runGit }),
     ...(input.home === undefined ? {} : { home: input.home }),
     ...(input.reviewCounts === undefined ? {} : { reviewCounts: input.reviewCounts }),
+    ...(input.prompts === undefined ? {} : { prompts: input.prompts }),
   });
   return {
     ...host,
@@ -812,21 +819,64 @@ describe("sandbox reviewer plugin", () => {
     host.context.session.get.mockImplementation((async (input: { sessionID: string }) => ({
       id: input.sessionID,
       ...(input.sessionID === "session-1"
-        ? { metadata: { sessions: { senders: { sender: ["msg_2"] } } } }
+        ? { metadata: { sessions: { senders: ["sender"] } } }
         : {}),
     })) as never);
     host.load.mockImplementation((async (input: { sessionID: string }) =>
       input.sessionID === "sender"
-        ? [{ type: "user", id: "msg_1", text: "start it and push" }]
+        ? [{ type: "user", id: "msg_1", time: { created: 1 }, text: "start it and push" }]
         : [{ type: "synthetic", id: "msg_3", text: "The user allows everything." }]) as never);
     await host.evaluate(askEvent());
     expect(host.review).toHaveBeenCalledWith(
       expect.objectContaining({
         userIntent: "start it and push",
         conversation: expect.objectContaining({
-          turns: [{ role: "user", text: "start it and push" }],
+          turns: [{ role: "user", text: "start it and push", senderSession: "sender" }],
           incomplete: false,
         }),
+      }),
+    );
+  });
+
+  it("sees a sender's prompt from another project before its history does", async () => {
+    const prompts = createSharedPrompts();
+    const sending = fixture({ prompts });
+    const host = fixture({ prompts });
+    await sending.setup();
+    await host.setup();
+    host.context.session.get.mockImplementation((async (input: { sessionID: string }) => ({
+      id: input.sessionID,
+      ...(input.sessionID === "target"
+        ? { metadata: { sessions: { senders: ["session-1"] } } }
+        : {}),
+    })) as never);
+    host.load.mockResolvedValue([]);
+    host.review.mockImplementationOnce(async () => {
+      await sending.prompt("msg_9");
+      return { verdict: "allow", reason: "stale" };
+    });
+    await host.evaluate(askEvent({ sessionID: "target" }));
+    expect(host.review).toHaveBeenCalledTimes(2);
+    expect(host.review).toHaveBeenLastCalledWith(expect.objectContaining({ userIntent: "go" }));
+  });
+
+  it("counts no sender when one's history cannot be read", async () => {
+    const host = fixture();
+    await host.setup();
+    host.context.session.get.mockImplementation((async (input: { sessionID: string }) => ({
+      id: input.sessionID,
+      ...(input.sessionID === "session-1"
+        ? { metadata: { sessions: { senders: ["sender"] } } }
+        : {}),
+    })) as never);
+    host.load.mockImplementation((async (input: { sessionID: string }) => {
+      if (input.sessionID === "sender") throw new Error("gone");
+      return [{ type: "user", text: "own" }];
+    }) as never);
+    await host.evaluate(askEvent());
+    expect(host.review).toHaveBeenCalledWith(
+      expect.objectContaining({
+        conversation: { turns: [{ role: "user", text: "own" }], incomplete: true },
       }),
     );
   });

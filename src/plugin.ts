@@ -7,7 +7,7 @@ import { parsePluginConfiguration } from "./config.js";
 import {
   conversationFromMessages,
   conversationWithSenders,
-  latestPromptText,
+  HISTORY_TIMEOUT_MS,
   readConversation,
   toolCallsFromMessages,
 } from "./conversation.js";
@@ -30,6 +30,7 @@ import {
   createIntentTracker,
   createRootSessionResolver,
   parentIdentifier,
+  type PromptSequence,
 } from "./session-root.js";
 import { findSenders, type Senders } from "./session-senders.js";
 import type { PluginDependencies } from "./shared.js";
@@ -235,8 +236,14 @@ export function createSharedReviewCounter() {
   };
 }
 
-/** Shorter than the whole history read, so one slow sender does not cost the session's own turns. */
-const SENDER_HISTORY_TIMEOUT_MS = 500;
+/** Prompts of every project's sessions: a sender can run in another project. */
+export type SharedPrompts = { live: Map<string, LivePrompt>; order: PromptSequence };
+
+export function createSharedPrompts(): SharedPrompts {
+  return { live: new Map(), order: { sequence: 0, latest: new Map() } };
+}
+
+const lastInputKey = (sessionID: string) => `last-input/${sessionID}`;
 
 /** When a failed root lookup is tried again, so the root still gets the count. */
 const rootRetryDelaysMs = [5_000, 30_000, 120_000];
@@ -247,8 +254,10 @@ export function createPlugin(
     runGit?: RunGit;
     home?: string;
     reviewCounts?: SharedReviewCounter;
+    prompts?: SharedPrompts;
   },
 ): Plugin.Plugin {
+  const prompts = dependencies.prompts ?? createSharedPrompts();
   const reviewCounts = dependencies.reviewCounts ?? createSharedReviewCounter();
   return {
     id: pluginID,
@@ -285,7 +294,19 @@ export function createPlugin(
         directory,
       });
 
-      const intents = new Map<string, LivePrompt>();
+      const intents = prompts.live;
+      // Survives compaction, which removes the person's turns from the history.
+      const recordInput = async (sessionID: string) => {
+        try {
+          await context.storage.set(lastInputKey(sessionID), Date.now());
+        } catch (error) {
+          process.stderr.write(`${pluginID}: could not record a prompt time: ${String(error)}\n`);
+        }
+      };
+      const lastInput = async (sessionID: string) => {
+        const time = await context.storage.get(lastInputKey(sessionID));
+        return typeof time === "number" ? { lastInput: time } : {};
+      };
       const history = async (sessionID: string, live: LivePrompt | undefined) => ({
         messages: await context.session.context({ sessionID }),
         sessionID,
@@ -294,40 +315,39 @@ export function createPlugin(
       const conversation = async (input: { rootSessionID: string; senders: Senders }) => {
         const sessionID = input.rootSessionID;
         const { senders } = input.senders;
-        let incomplete = input.senders.incomplete;
-        const read = await readConversation({
-          latest: () => intents.get(sessionID),
-          load: async (live) => {
-            if (senders.length === 0) {
-              return conversationFromMessages({
+        let withSenders: ReturnType<typeof conversationWithSenders> | undefined;
+        if (senders.length > 0) {
+          try {
+            const merged = async (id: string) => ({
+              ...(await history(id, intents.get(id))),
+              ...(await lastInput(id)),
+            });
+            const [own, ...others] = await withTimeout({
+              promise: Promise.all([
+                merged(sessionID),
+                ...senders.map((sender) => merged(sender.sessionID)),
+              ] as const),
+              ms: HISTORY_TIMEOUT_MS,
+              message: "Sender history timed out.",
+            });
+            withSenders = conversationWithSenders({ own, senders: others });
+          } catch {
+            // A revocation could be in what was not read, so no sender counts.
+          }
+        }
+        const read =
+          withSenders ??
+          (await readConversation({
+            latest: () => intents.get(sessionID),
+            load: async (live) =>
+              conversationFromMessages({
                 ...(await history(sessionID, live)),
                 includeAssistant: configuration.conversation.includeAssistant,
-              });
-            }
-            const [own, ...histories] = await Promise.all([
-              history(sessionID, live),
-              ...senders.map(async (sender) => {
-                try {
-                  const messages = await withTimeout({
-                    promise: history(sender.sessionID, intents.get(sender.sessionID)),
-                    ms: SENDER_HISTORY_TIMEOUT_MS,
-                    message: "Sender history timed out.",
-                  });
-                  return [{ ...messages, sends: sender.sends }];
-                } catch {
-                  incomplete = true;
-                  return [];
-                }
               }),
-            ]);
-            return conversationWithSenders({ own, senders: histories.flat() });
-          },
-        });
-        read.conversation.incomplete ||= incomplete;
-        // With senders, the latest prompt may be one the person typed in another session.
-        return senders.length === 0
-          ? read
-          : { ...read, userIntent: latestPromptText(read.conversation) };
+          }));
+        read.conversation.incomplete ||=
+          input.senders.incomplete || (senders.length > 0 && withSenders === undefined);
+        return read;
       };
       // Subagent (child) sessions are prompted by the parent agent, not by the
       // person, so the person's intent is read from the root session.
@@ -342,6 +362,7 @@ export function createPlugin(
             session: (sessionID) => context.session.get({ sessionID }),
           }),
         conversation,
+        prompts: prompts.order,
       });
       await reviewCounts.register(context);
       // The requesting session is counted at once; its root once the lookup
@@ -385,8 +406,13 @@ export function createPlugin(
 
       await context.session.hook("prompt", (event) => {
         if (event.metadata?.synthetic || event.metadata?.ignored) return;
-        intents.set(event.sessionID, { id: event.messageID, text: event.prompt.text });
+        intents.set(event.sessionID, {
+          id: event.messageID,
+          text: event.prompt.text,
+          at: Date.now(),
+        });
         tracker.prompted(event.sessionID);
+        void recordInput(event.sessionID);
       });
 
       await context.tool.transform((editor) => {
@@ -593,6 +619,9 @@ export function createPlugin(
       });
 
       await context.tool.hook("execute.after", async (event) => {
+        if (event.tool === "question" && event.status === "completed") {
+          void recordInput(event.sessionID);
+        }
         const key = callKey(event);
         const call = calls.get(key);
         calls.delete(key);
