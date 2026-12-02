@@ -98,9 +98,14 @@ type UnknownRootContext = { conversation?: { turns: never[]; incomplete: true } 
  * afterwards — even while the root is still being looked up — marks the review
  * as stale.
  */
-export function createIntentTracker<Context>(input: {
+export function createIntentTracker<
+  Context,
+  Senders extends { senders: { sessionID: string }[] },
+>(input: {
   rootSession(sessionID: string): Promise<string | undefined>;
-  conversation(rootSessionID: string): Promise<Context>;
+  /** The sessions whose person's prompts count for the root too. */
+  senders(rootSessionID: string): Promise<Senders>;
+  conversation(read: { rootSessionID: string; senders: Senders }): Promise<Context>;
 }): {
   prompted(sessionID: string): void;
   begin(sessionID: string): Promise<ReviewIntent<Context>>;
@@ -121,13 +126,17 @@ export function createIntentTracker<Context>(input: {
     const root = await input.rootSession(sessionID);
     // Unknown root: the review carries no intent, so only the session's own
     // prompts restart it (a prompt in the unknown root cannot be matched).
-    const intentSession = root ?? sessionID;
+    if (root === undefined) {
+      return {
+        changed: () => (latestPrompt.get(sessionID) ?? 0) > start,
+        context: async () => ({ conversation: { turns: [], incomplete: true } }),
+      };
+    }
+    const senders = await input.senders(root);
+    const intentSessions = [root, ...senders.senders.map((sender) => sender.sessionID)];
     return {
-      changed: () => (latestPrompt.get(intentSession) ?? 0) > start,
-      context: async () =>
-        root === undefined
-          ? { conversation: { turns: [], incomplete: true } }
-          : input.conversation(root),
+      changed: () => intentSessions.some((id) => (latestPrompt.get(id) ?? 0) > start),
+      context: async () => input.conversation({ rootSessionID: root, senders }),
     };
   };
   return {

@@ -107,11 +107,12 @@ describe("parentIdentifier", () => {
   });
 });
 
-function tracker(roots: Record<string, string | undefined>) {
+function tracker(roots: Record<string, string | undefined>, senders: string[] = []) {
   return createIntentTracker({
     rootSession: async (sessionID) => roots[sessionID],
-    conversation: async (root) => ({
-      userIntent: `intent of ${root}`,
+    senders: async () => ({ senders: senders.map((sessionID) => ({ sessionID })) }),
+    conversation: async ({ rootSessionID }) => ({
+      userIntent: `intent of ${rootSessionID}`,
       conversation: { turns: [], incomplete: false },
     }),
   });
@@ -135,6 +136,14 @@ describe("createIntentTracker", () => {
     expect(intent.changed()).toBe(true);
   });
 
+  it("marks a review stale when a sender's session is prompted", async () => {
+    const intents = tracker({ started: "started" }, ["sender"]);
+    const intent = await intents.begin("started");
+    expect(intent.changed()).toBe(false);
+    intents.prompted("sender");
+    expect(intent.changed()).toBe(true);
+  });
+
   it("ignores prompts before the review began and prompts of unrelated sessions", async () => {
     const intents = tracker({ child: "root" });
     intents.prompted("root");
@@ -148,6 +157,7 @@ describe("createIntentTracker", () => {
     const root = Promise.withResolvers<string | undefined>();
     const intents = createIntentTracker({
       rootSession: () => root.promise,
+      senders: async () => ({ senders: [] }),
       conversation: async () => ({ conversation: { turns: [], incomplete: false } }),
     });
     const pending = intents.begin("child");

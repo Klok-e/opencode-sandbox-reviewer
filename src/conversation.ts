@@ -4,6 +4,14 @@ export const HISTORY_TIMEOUT_MS = 1_000;
 export const MAX_CONVERSATION_TURNS = 8;
 const MAX_CONVERSATION_CHARACTERS = 12_000;
 
+type ConversationLimits = { turns: number; characters: number };
+const sessionLimits: ConversationLimits = {
+  turns: MAX_CONVERSATION_TURNS,
+  characters: MAX_CONVERSATION_CHARACTERS,
+};
+/** Per stretch of a sender's history: up to the first send, up to the latest, and after it. */
+const senderLimits: ConversationLimits = { turns: 4, characters: 6_000 };
+
 export type ConversationTurn = {
   role: "user" | "assistant";
   text: string;
@@ -17,6 +25,8 @@ export type ConversationContext = {
   turns: ConversationTurn[];
   /** Evidence of omission, not a guarantee of completeness when false. */
   incomplete: boolean;
+  /** What the turns were bounded to, when not one session's limits. */
+  limits?: ConversationLimits;
 };
 
 /** A prompt captured by the prompt hook, which may not have reached the history yet. */
@@ -27,16 +37,15 @@ export type LivePrompt = { id: string; text: string };
  * `replied-to` turn is kept with the user turn after it and counts toward
  * neither limit, so it never displaces a user turn.
  */
-export function boundedConversation(turns: ConversationTurn[]): ConversationContext {
+export function boundedConversation(
+  turns: ConversationTurn[],
+  limits: ConversationLimits = sessionLimits,
+): ConversationContext {
   const kept = new Set<ConversationTurn>();
   let characters = 0;
   for (const turn of turns.toReversed()) {
     if (turn.source === "replied-to") continue;
-    if (
-      kept.size === MAX_CONVERSATION_TURNS ||
-      characters + turn.text.length > MAX_CONVERSATION_CHARACTERS
-    )
-      break;
+    if (kept.size === limits.turns || characters + turn.text.length > limits.characters) break;
     kept.add(turn);
     characters += turn.text.length;
   }
@@ -54,15 +63,81 @@ export function boundedConversation(turns: ConversationTurn[]): ConversationCont
  * prompt missing from the history is placed by its message ID, which orders
  * messages by creation, so it pairs with exactly what preceded it.
  */
-export function conversationFromMessages(input: {
+export function conversationFromMessages(input: SessionMessages): ConversationContext {
+  const { turns, incomplete } = turnsFromMessages(input);
+  const conversation = boundedConversation(turns);
+  conversation.incomplete ||= incomplete;
+  return conversation;
+}
+
+type SessionMessages = {
   messages: unknown;
   sessionID: string;
   includeAssistant: boolean;
   live?: LivePrompt;
+};
+
+type SenderMessages = Omit<SessionMessages, "includeAssistant"> & { sends: readonly string[] };
+
+/**
+ * One conversation from a session and the senders of its messages, in the
+ * order the turns were written, so that a later revocation in any of them
+ * still comes later. A sender's turns are kept around its sends too: what
+ * authorized a send must not be displaced by what the person discussed since.
+ */
+export function conversationWithSenders(input: {
+  own: Omit<SessionMessages, "includeAssistant">;
+  senders: readonly SenderMessages[];
 }): ConversationContext {
+  const merged: { id: string; turn: ConversationTurn }[] = [];
+  let incomplete = false;
+  const add = (part: { turns: ConversationTurn[]; ids: string[]; limits: ConversationLimits }) => {
+    const bounded = boundedConversation(part.turns, part.limits);
+    const kept = new Set(bounded.turns);
+    incomplete ||= bounded.incomplete;
+    part.turns.forEach((turn, index) => {
+      if (kept.has(turn)) merged.push({ id: part.ids[index] ?? "", turn });
+    });
+  };
+  const own = turnsFromMessages({ ...input.own, includeAssistant: false });
+  incomplete ||= own.incomplete;
+  add({ ...own, limits: sessionLimits });
+  for (const { sends, ...sender } of input.senders) {
+    const history = turnsFromMessages({ ...sender, includeAssistant: false });
+    incomplete ||= history.incomplete;
+    const stretchOf = (id: string) => sends.filter((send) => id > send).length;
+    for (let stretch = 0; stretch <= sends.length; stretch++) {
+      const inStretch = (_: unknown, index: number) =>
+        stretchOf(history.ids[index] ?? "") === stretch;
+      add({
+        turns: history.turns.filter(inStretch),
+        ids: history.ids.filter(inStretch),
+        limits: senderLimits,
+      });
+    }
+  }
+  merged.sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+  const stretches = input.senders.reduce((count, { sends }) => count + sends.length + 1, 0);
+  return {
+    turns: merged.map(({ turn }) => turn),
+    incomplete,
+    limits: {
+      turns: sessionLimits.turns + stretches * senderLimits.turns,
+      characters: sessionLimits.characters + stretches * senderLimits.characters,
+    },
+  };
+}
+
+/** A session's turns, each with the ID of the message that added it. */
+function turnsFromMessages(input: SessionMessages): {
+  turns: ConversationTurn[];
+  ids: string[];
+  incomplete: boolean;
+} {
   const messages = historyMessages(input.messages);
   let incomplete = false;
   const turns: ConversationTurn[] = [];
+  const ids: string[] = [];
   const replies = createReplyTracker();
   for (const message of withLivePrompt({ messages, live: input.live })) {
     if (!isRecord(message)) continue;
@@ -84,10 +159,10 @@ export function conversationFromMessages(input: {
     const answerContext = questionTurns({ message, parts });
     turns.push(...answerContext.turns);
     incomplete ||= answerContext.incomplete;
+    const id = typeof message.id === "string" ? message.id : "";
+    while (ids.length < turns.length) ids.push(id);
   }
-  const conversation = boundedConversation(turns);
-  conversation.incomplete ||= incomplete;
-  return conversation;
+  return { turns, ids, incomplete };
 }
 
 /** The message list of a session history, bare or wrapped in `{data}`. */
@@ -397,11 +472,14 @@ export async function readConversation(input: {
   }
   // userIntent is always the latest ordinary human prompt, never a question
   // created by the model or the model-authored labels the user selected.
-  const userIntent =
-    latest?.text ??
-    conversation.turns.findLast((turn) => turn.role === "user" && turn.source !== "question-answer")
-      ?.text;
-  return { userIntent, conversation };
+  return { userIntent: latest?.text ?? latestPromptText(conversation), conversation };
+}
+
+/** The latest ordinary prompt among the turns. */
+export function latestPromptText(conversation: ConversationContext): string | undefined {
+  return conversation.turns.findLast(
+    (turn) => turn.role === "user" && turn.source !== "question-answer",
+  )?.text;
 }
 
 type ToolCall = { tool: string; status: string; input: unknown };

@@ -6,6 +6,8 @@ import type { Plugin } from "@opencode/plugin";
 import { parsePluginConfiguration } from "./config.js";
 import {
   conversationFromMessages,
+  conversationWithSenders,
+  latestPromptText,
   readConversation,
   toolCallsFromMessages,
 } from "./conversation.js";
@@ -29,6 +31,7 @@ import {
   createRootSessionResolver,
   parentIdentifier,
 } from "./session-root.js";
+import { findSenders, type Senders } from "./session-senders.js";
 import type { PluginDependencies } from "./shared.js";
 import { isRecord, reviewAsk, withTimeout } from "./shared.js";
 
@@ -232,6 +235,9 @@ export function createSharedReviewCounter() {
   };
 }
 
+/** Shorter than the whole history read, so one slow sender does not cost the session's own turns. */
+const SENDER_HISTORY_TIMEOUT_MS = 500;
+
 /** When a failed root lookup is tried again, so the root still gets the count. */
 const rootRetryDelaysMs = [5_000, 30_000, 120_000];
 
@@ -280,23 +286,63 @@ export function createPlugin(
       });
 
       const intents = new Map<string, LivePrompt>();
-      const conversation = (sessionID: string) =>
-        readConversation({
+      const history = async (sessionID: string, live: LivePrompt | undefined) => ({
+        messages: await context.session.context({ sessionID }),
+        sessionID,
+        ...(live === undefined ? {} : { live }),
+      });
+      const conversation = async (input: { rootSessionID: string; senders: Senders }) => {
+        const sessionID = input.rootSessionID;
+        const { senders } = input.senders;
+        let incomplete = input.senders.incomplete;
+        const read = await readConversation({
           latest: () => intents.get(sessionID),
-          load: async (live) =>
-            conversationFromMessages({
-              messages: await context.session.context({ sessionID }),
-              sessionID,
-              includeAssistant: configuration.conversation.includeAssistant,
-              ...(live === undefined ? {} : { live }),
-            }),
+          load: async (live) => {
+            if (senders.length === 0) {
+              return conversationFromMessages({
+                ...(await history(sessionID, live)),
+                includeAssistant: configuration.conversation.includeAssistant,
+              });
+            }
+            const [own, ...histories] = await Promise.all([
+              history(sessionID, live),
+              ...senders.map(async (sender) => {
+                try {
+                  const messages = await withTimeout({
+                    promise: history(sender.sessionID, intents.get(sender.sessionID)),
+                    ms: SENDER_HISTORY_TIMEOUT_MS,
+                    message: "Sender history timed out.",
+                  });
+                  return [{ ...messages, sends: sender.sends }];
+                } catch {
+                  incomplete = true;
+                  return [];
+                }
+              }),
+            ]);
+            return conversationWithSenders({ own, senders: histories.flat() });
+          },
         });
+        read.conversation.incomplete ||= incomplete;
+        // With senders, the latest prompt may be one the person typed in another session.
+        return senders.length === 0
+          ? read
+          : { ...read, userIntent: latestPromptText(read.conversation) };
+      };
       // Subagent (child) sessions are prompted by the parent agent, not by the
       // person, so the person's intent is read from the root session.
       const rootSession = createRootSessionResolver(async (sessionID) =>
         parentIdentifier(await context.session.get({ sessionID })),
       );
-      const tracker = createIntentTracker({ rootSession, conversation });
+      const tracker = createIntentTracker({
+        rootSession,
+        senders: (rootSessionID) =>
+          findSenders({
+            rootSessionID,
+            session: (sessionID) => context.session.get({ sessionID }),
+          }),
+        conversation,
+      });
       await reviewCounts.register(context);
       // The requesting session is counted at once; its root once the lookup
       // succeeds, which a slow or failing session store can delay.

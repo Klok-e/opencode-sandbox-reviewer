@@ -249,6 +249,13 @@ Set them only in configuration you trust: they can widen what is allowed.
   authorizes exactly the action it concretely names. `conversation.includeAssistant: true` adds the
   rest of the assistant text as untrusted context. Subagent sessions read the root session's
   conversation.
+- **Senders.** A session whose metadata names senders (`sessions.senders`, written by a plugin that
+  sends agent-written messages between top-level sessions) is also judged by what the person told
+  up to 4 senders, their own senders included: up to 4 turns / 6,000 characters each before the
+  first send, between it and the latest, and after it, merged in time order without extra assistant
+  text. A sender that cannot be read or is a subagent adds nothing and marks the conversation
+  incomplete. The message itself never authorizes anything. A prompt in a sender's session restarts
+  a review only within the same project instance.
 - **`toolCalls`**: the requesting session's own tool calls since its latest user message, inputs
   only, never results (tool output is where injected text comes from). Lookups (`read`, `glob`,
   `grep`, `list`, `lsp`, `question`, `todowrite`, `skill`) are left out; the newest 20 calls within
