@@ -881,6 +881,31 @@ describe("sandbox reviewer plugin", () => {
     );
   });
 
+  it("counts no prompt whose time could not be recorded", async () => {
+    const host = fixture();
+    await host.setup();
+    host.context.storage.set.mockRejectedValueOnce(new Error("full"));
+    await expect(host.prompt("msg_1")).rejects.toThrow("full");
+    await host.evaluate(askEvent());
+    expect(host.review).toHaveBeenCalledWith(
+      expect.objectContaining({ userIntent: "Run the tests" }),
+    );
+  });
+
+  it("retries a failed session lookup once, then denies", async () => {
+    const host = fixture();
+    await host.setup();
+    await host.evaluate(askEvent());
+    host.context.session.get.mockRejectedValueOnce(new Error("busy"));
+    const retried = askEvent();
+    await host.evaluate(retried);
+    expect(retried.effect).toBe("allow");
+    host.context.session.get.mockRejectedValue(new Error("busy"));
+    const failed = askEvent();
+    await host.evaluate(failed);
+    expect(failed.effect).toBe("deny");
+  });
+
   it("denies a missing read target without consulting the reviewer", async () => {
     const directory = testProjectDirectory();
     onTestFinished(() => rmSync(directory, { recursive: true, force: true }));

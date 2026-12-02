@@ -79,9 +79,12 @@ export async function findSenders(input: {
       await follow({ sessionID, session });
     }
   };
+  // A failure to learn whether there are senders fails the review: without the
+  // conversation the person's restrictions would be missing.
+  const root = await read(input.rootSessionID).catch(() => read(input.rootSessionID));
   let unreadable = false;
   try {
-    await follow({ sessionID: input.rootSessionID, session: await read(input.rootSessionID) });
+    await follow({ sessionID: input.rootSessionID, session: root });
   } catch {
     unreadable = true;
   }

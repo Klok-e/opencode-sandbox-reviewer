@@ -405,13 +405,14 @@ export function createPlugin(
 
       await context.session.hook("prompt", async (event) => {
         if (event.metadata?.synthetic || event.metadata?.ignored) return;
+        // First: a prompt that fails here must not count.
+        await recordInput(event.sessionID);
         intents.set(event.sessionID, {
           id: event.messageID,
           text: event.prompt.text,
           at: Date.now(),
         });
         tracker.prompted(event.sessionID);
-        await recordInput(event.sessionID);
       });
 
       await context.tool.transform((editor) => {
@@ -458,7 +459,7 @@ export function createPlugin(
               }
             : {}),
         };
-        const { result: outcome } = await tracker.review(ask.sessionID, async (intent) =>
+        const reviewed = tracker.review(ask.sessionID, async (intent) =>
           reviewAsk({
             reviewer,
             request: {
@@ -469,6 +470,10 @@ export function createPlugin(
               toolCalls: await toolCalls(ask.sessionID),
             },
           }),
+        );
+        const outcome = await reviewed.then(
+          ({ result }) => result,
+          (error: unknown) => ({ kind: "failed" as const, error }),
         );
         void countReview({ sessionID: ask.sessionID, denied: outcome.kind !== "allow" });
         if (outcome.kind === "allow") return { effect: "allow", message: outcome.verdict.reason };
