@@ -32,6 +32,13 @@ describe("reviewState", () => {
     });
   });
 
+  it("passes sender messages through beside the conversation", () => {
+    const senderMessages = { note: "partial", exchanges: [{ user: "start" }] };
+    expect(
+      reviewState({ sessionID: "session", action: "read", resource: 1, senderMessages }),
+    ).toEqual({ action: "read", resource: 1, userIntent: null, senderMessages });
+  });
+
   it("uses null for blank intent and omits context it was not given", () => {
     expect(
       reviewState({ sessionID: "session", action: "read", resource: undefined, userIntent: " " }),

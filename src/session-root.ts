@@ -88,9 +88,6 @@ type ReviewIntent<Context> = {
   context(): Promise<Context | UnknownRootContext>;
 };
 
-/** Prompts numbered in the order they arrived. */
-export type PromptSequence = { sequence: number; latest: Map<string, number> };
-
 type UnknownRootContext = { conversation?: { turns: never[]; incomplete: true } };
 
 /**
@@ -101,16 +98,9 @@ type UnknownRootContext = { conversation?: { turns: never[]; incomplete: true } 
  * afterwards — even while the root is still being looked up — marks the review
  * as stale.
  */
-export function createIntentTracker<
-  Context,
-  Senders extends { senders: { sessionID: string }[] },
->(input: {
+export function createIntentTracker<Context>(input: {
   rootSession(sessionID: string): Promise<string | undefined>;
-  /** The sessions whose person's prompts count for the root too. */
-  senders(rootSessionID: string): Promise<Senders>;
-  conversation(read: { rootSessionID: string; senders: Senders }): Promise<Context>;
-  /** Shared by instances whose sessions can send each other messages. */
-  prompts?: PromptSequence;
+  conversation(rootSessionID: string): Promise<Context>;
 }): {
   prompted(sessionID: string): void;
   begin(sessionID: string): Promise<ReviewIntent<Context>>;
@@ -124,29 +114,26 @@ export function createIntentTracker<
     review: (intent: ReviewIntent<Context>) => Promise<T>,
   ): Promise<{ result: T; intent: ReviewIntent<Context> }>;
 } {
-  const prompts = input.prompts ?? { sequence: 0, latest: new Map<string, number>() };
+  let sequence = 0;
+  const latestPrompt = new Map<string, number>();
   const begin = async (sessionID: string): Promise<ReviewIntent<Context>> => {
-    const start = prompts.sequence;
+    const start = sequence;
     const root = await input.rootSession(sessionID);
     // Unknown root: the review carries no intent, so only the session's own
     // prompts restart it (a prompt in the unknown root cannot be matched).
-    if (root === undefined) {
-      return {
-        changed: () => (prompts.latest.get(sessionID) ?? 0) > start,
-        context: async () => ({ conversation: { turns: [], incomplete: true } }),
-      };
-    }
-    const senders = await input.senders(root);
-    const intentSessions = [root, ...senders.senders.map((sender) => sender.sessionID)];
+    const intentSession = root ?? sessionID;
     return {
-      changed: () => intentSessions.some((id) => (prompts.latest.get(id) ?? 0) > start),
-      context: async () => input.conversation({ rootSessionID: root, senders }),
+      changed: () => (latestPrompt.get(intentSession) ?? 0) > start,
+      context: async () =>
+        root === undefined
+          ? { conversation: { turns: [], incomplete: true } }
+          : input.conversation(root),
     };
   };
   return {
     prompted: (sessionID) => {
-      prompts.sequence += 1;
-      prompts.latest.set(sessionID, prompts.sequence);
+      sequence += 1;
+      latestPrompt.set(sessionID, sequence);
     },
     begin,
     review: async (sessionID, review) => {

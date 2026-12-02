@@ -4,14 +4,6 @@ export const HISTORY_TIMEOUT_MS = 1_000;
 export const MAX_CONVERSATION_TURNS = 8;
 const MAX_CONVERSATION_CHARACTERS = 12_000;
 
-type ConversationLimits = { turns: number; characters: number };
-const sessionLimits: ConversationLimits = {
-  turns: MAX_CONVERSATION_TURNS,
-  characters: MAX_CONVERSATION_CHARACTERS,
-};
-/** For a session and the senders of its messages together. */
-const senderLimits: ConversationLimits = { turns: 16, characters: 24_000 };
-
 export type ConversationTurn = {
   role: "user" | "assistant";
   text: string;
@@ -20,34 +12,31 @@ export type ConversationTurn = {
    * result. `replied-to`: the assistant text the next user turn replies to.
    */
   source?: "question-answer" | "replied-to";
-  /** The sender's session the turn comes from; absent for the reviewed session's own turns. */
-  senderSession?: string;
 };
 export type ConversationContext = {
   turns: ConversationTurn[];
   /** Evidence of omission, not a guarantee of completeness when false. */
   incomplete: boolean;
-  /** What the turns were bounded to, when not one session's limits. */
-  limits?: ConversationLimits;
 };
 
 /** A prompt captured by the prompt hook, which may not have reached the history yet. */
-export type LivePrompt = { id: string; text: string; at?: number };
+export type LivePrompt = { id: string; text: string };
 
 /**
  * Keep whole recent turns: a text preview could hide a revocation. A
  * `replied-to` turn is kept with the user turn after it and counts toward
  * neither limit, so it never displaces a user turn.
  */
-export function boundedConversation(
-  turns: ConversationTurn[],
-  limits: ConversationLimits = sessionLimits,
-): ConversationContext {
+export function boundedConversation(turns: ConversationTurn[]): ConversationContext {
   const kept = new Set<ConversationTurn>();
   let characters = 0;
   for (const turn of turns.toReversed()) {
     if (turn.source === "replied-to") continue;
-    if (kept.size === limits.turns || characters + turn.text.length > limits.characters) break;
+    if (
+      kept.size === MAX_CONVERSATION_TURNS ||
+      characters + turn.text.length > MAX_CONVERSATION_CHARACTERS
+    )
+      break;
     kept.add(turn);
     characters += turn.text.length;
   }
@@ -65,95 +54,22 @@ export function boundedConversation(
  * prompt missing from the history is placed by its message ID, which orders
  * messages by creation, so it pairs with exactly what preceded it.
  */
-export function conversationFromMessages(input: SessionMessages): ConversationContext {
-  const { turns, incomplete } = turnsFromMessages(input);
-  const conversation = boundedConversation(turns);
-  conversation.incomplete ||= incomplete;
-  return conversation;
-}
-
-type SessionMessages = {
+export function conversationFromMessages(input: {
   messages: unknown;
   sessionID: string;
   includeAssistant: boolean;
   live?: LivePrompt;
-};
-
-type MergedMessages = Omit<SessionMessages, "includeAssistant"> & {
-  /**
-   * When the person last wrote in the session, whether or not the history
-   * still has it: 0 for never, absent for unknown.
-   */
-  lastInput?: number;
-};
-
-/**
- * One conversation from a session and the senders of its messages, in the
- * order the person wrote the turns. It is one window without gaps: a turn left
- * out in any session drops every older turn in all of them, so a revocation is
- * never lost while the permission it revokes is kept.
- */
-export function conversationWithSenders(input: {
-  own: MergedMessages;
-  senders: readonly MergedMessages[];
-}): { userIntent?: string; conversation: ConversationContext } {
-  const histories = [input.own, ...input.senders].map(({ lastInput, ...messages }, index) => {
-    const history = turnsFromMessages({ ...messages, includeAssistant: false });
-    const { compactedAt } = history;
-    return {
-      turns: history.turns.map((turn, position) => ({
-        turn: index === 0 ? turn : { ...turn, senderSession: messages.sessionID },
-        at: history.times[position] ?? 0,
-      })),
-      incomplete: history.incomplete,
-      omittedUntil: Math.max(
-        history.omittedUntil,
-        compactedAt === undefined ? 0 : Math.min(lastInput ?? compactedAt, compactedAt),
-      ),
-    };
-  });
-  const omittedUntil = Math.max(...histories.map((history) => history.omittedUntil));
-  const merged = histories
-    .flatMap((history) => history.turns)
-    .toSorted((left, right) => left.at - right.at);
-  const known = merged.filter(({ at }) => at > omittedUntil).map(({ turn }) => turn);
-  const conversation = boundedConversation(known, senderLimits);
-  conversation.incomplete ||=
-    known.length !== merged.length || histories.some((history) => history.incomplete);
-  // From before bounding: an oversized newest prompt must not revive an older one.
-  return {
-    userIntent: latestPromptText(known),
-    conversation: { ...conversation, limits: senderLimits },
-  };
-}
-
-/** A session's turns, each with the time the person or agent wrote it. */
-function turnsFromMessages(input: SessionMessages): {
-  turns: ConversationTurn[];
-  times: number[];
-  incomplete: boolean;
-  /** The latest unreadable answer's time, or 0. */
-  omittedUntil: number;
-  compactedAt: number | undefined;
-} {
+}): ConversationContext {
   const messages = historyMessages(input.messages);
   let incomplete = false;
-  let omittedUntil = 0;
-  let compactedAt: number | undefined;
   const turns: ConversationTurn[] = [];
-  const times: number[] = [];
   const replies = createReplyTracker();
   for (const message of withLivePrompt({ messages, live: input.live })) {
     if (!isRecord(message)) continue;
     if (message.sessionID !== undefined && message.sessionID !== input.sessionID) continue;
-    const written = writtenAt(message);
     const parts = message.content;
     if (hasCompaction({ message, parts })) {
       incomplete = true;
-      // One still running or failed removed nothing.
-      if (message.status === undefined || message.status === "completed") {
-        compactedAt = Math.max(compactedAt ?? 0, timeOf(message, "created") ?? Infinity);
-      }
       replies.forget();
       continue;
     }
@@ -165,51 +81,13 @@ function turnsFromMessages(input: SessionMessages): {
       askedQuestion: hasQuestionCall(parts),
       included: turn,
     });
-    while (times.length < turns.length) times.push(written);
     const answerContext = questionTurns({ message, parts });
     turns.push(...answerContext.turns);
     incomplete ||= answerContext.incomplete;
-    // An answer counts from when it was given, not from when it was asked.
-    const answered = Math.max(written, answeredAt(parts));
-    if (answerContext.incomplete) omittedUntil = Math.max(omittedUntil, answered);
-    while (times.length < turns.length) times.push(answered);
   }
-  return { turns, times, incomplete, omittedUntil, compactedAt };
-}
-
-function timeOf(value: Record<string, unknown>, key: "created" | "completed"): number | undefined {
-  const time = isRecord(value.time) ? value.time[key] : undefined;
-  return typeof time === "number" ? time : undefined;
-}
-
-const ID_TIME_RANGE_MS = 2 ** 36;
-const MAX_DELIVERY_LAG_MS = 30 * 24 * 60 * 60 * 1_000;
-
-/**
- * When a message was written. `time.created` is its delivery, which a busy
- * session delays; its ID holds the submission time, whose upper bits are cut
- * off. The ID of a copy in a fork is newer than the message, so it is not used.
- */
-function writtenAt(message: Record<string, unknown>): number {
-  const created = timeOf(message, "created");
-  if (created === undefined) return 0;
-  const digits =
-    typeof message.id === "string" ? /^msg_([0-9a-f]{12})/.exec(message.id)?.[1] : undefined;
-  if (digits === undefined) return created;
-  const submitted = Math.floor(Number.parseInt(digits, 16) / 4_096);
-  const lag = (((created - submitted) % ID_TIME_RANGE_MS) + ID_TIME_RANGE_MS) % ID_TIME_RANGE_MS;
-  return lag <= MAX_DELIVERY_LAG_MS ? created - lag : created;
-}
-
-/** When the latest of a message's questions was answered, or 0. */
-function answeredAt(parts: unknown): number {
-  if (!Array.isArray(parts)) return 0;
-  return Math.max(
-    0,
-    ...parts.map((part) =>
-      isRecord(part) && part.name === "question" ? (timeOf(part, "completed") ?? 0) : 0,
-    ),
-  );
+  const conversation = boundedConversation(turns);
+  conversation.incomplete ||= incomplete;
+  return conversation;
 }
 
 /** The message list of a session history, bare or wrapped in `{data}`. */
@@ -223,12 +101,7 @@ function withLivePrompt(input: { messages: unknown[]; live: LivePrompt | undefin
   const { messages, live } = input;
   if (live === undefined || messages.some((message) => isRecord(message) && message.id === live.id))
     return messages;
-  const prompt = {
-    type: "user",
-    id: live.id,
-    text: live.text,
-    ...(live.at === undefined ? {} : { time: { created: live.at } }),
-  };
+  const prompt = { type: "user", id: live.id, text: live.text };
   const later = messages.findIndex(
     (message) => isRecord(message) && typeof message.id === "string" && message.id > live.id,
   );
@@ -524,12 +397,11 @@ export async function readConversation(input: {
   }
   // userIntent is always the latest ordinary human prompt, never a question
   // created by the model or the model-authored labels the user selected.
-  return { userIntent: latest?.text ?? latestPromptText(conversation.turns), conversation };
-}
-
-/** The latest ordinary prompt among the turns. */
-function latestPromptText(turns: readonly ConversationTurn[]): string | undefined {
-  return turns.findLast((turn) => turn.role === "user" && turn.source !== "question-answer")?.text;
+  const userIntent =
+    latest?.text ??
+    conversation.turns.findLast((turn) => turn.role === "user" && turn.source !== "question-answer")
+      ?.text;
+  return { userIntent, conversation };
 }
 
 type ToolCall = { tool: string; status: string; input: unknown };

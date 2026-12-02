@@ -1,13 +1,7 @@
 import { AuditingReviewer, createAuditLogger } from "./audit.js";
 import { CodexReviewer } from "./codex-reviewer.js";
 import { ConcurrencyLimitedReviewer } from "./concurrency-limit.js";
-import {
-  createPlugin,
-  createSharedPrompts,
-  createSharedReviewCounter,
-  type SharedPrompts,
-  type SharedReviewCounter,
-} from "./plugin.js";
+import { createPlugin, createSharedReviewCounter, type SharedReviewCounter } from "./plugin.js";
 import { RedactingReviewer } from "./redaction.js";
 import { RetryingReviewer } from "./retrying-reviewer.js";
 import type { Reviewer } from "./reviewer.js";
@@ -55,14 +49,6 @@ function processReviewCounter(): SharedReviewCounter {
   return holder[key];
 }
 
-/** The prompts of the whole server process, for the same reason. */
-function processPrompts(): SharedPrompts {
-  const key = Symbol.for("opencode-sandbox-reviewer.prompts");
-  const holder = globalThis as { [key]?: SharedPrompts };
-  holder[key] ??= createSharedPrompts();
-  return holder[key];
-}
-
 /**
  * The OpenCode `id` + `setup` plugin definition. `Plugin.define()` from
  * `@opencode/plugin` is an identity function, so the definition is spelled out
@@ -75,7 +61,6 @@ export function createSandboxReviewerPlugin(
     createReviewer,
     sandbox: createSandboxDriver(),
     reviewCounts: processReviewCounter(),
-    prompts: processPrompts(),
     ...input.dependencies,
   });
 }

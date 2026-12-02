@@ -6,7 +6,6 @@ import type { Plugin } from "@opencode/plugin";
 import { parsePluginConfiguration } from "./config.js";
 import {
   conversationFromMessages,
-  conversationWithSenders,
   HISTORY_TIMEOUT_MS,
   readConversation,
   toolCallsFromMessages,
@@ -26,13 +25,12 @@ import { createReviewCounter } from "./review-counter.js";
 import { sanitizeReason } from "./reviewer.js";
 import { type ReviewCounts, ReviewCountsRpc } from "./rpc.js";
 import type { SandboxDriver } from "./sandbox.js";
+import { senderMessagesOf, unavailableSenderMessages } from "./sender-messages.js";
 import {
   createIntentTracker,
   createRootSessionResolver,
   parentIdentifier,
-  type PromptSequence,
 } from "./session-root.js";
-import { findSenders, type Senders } from "./session-senders.js";
 import type { PluginDependencies } from "./shared.js";
 import { isRecord, reviewAsk, withTimeout } from "./shared.js";
 
@@ -236,15 +234,6 @@ export function createSharedReviewCounter() {
   };
 }
 
-/** Prompts of every project's sessions: a sender can run in another project. */
-export type SharedPrompts = { live: Map<string, LivePrompt>; order: PromptSequence };
-
-export function createSharedPrompts(): SharedPrompts {
-  return { live: new Map(), order: { sequence: 0, latest: new Map() } };
-}
-
-const lastInputKey = (sessionID: string) => `last-input/${sessionID}`;
-
 /** When a failed root lookup is tried again, so the root still gets the count. */
 const rootRetryDelaysMs = [5_000, 30_000, 120_000];
 
@@ -254,10 +243,8 @@ export function createPlugin(
     runGit?: RunGit;
     home?: string;
     reviewCounts?: SharedReviewCounter;
-    prompts?: SharedPrompts;
   },
 ): Plugin.Plugin {
-  const prompts = dependencies.prompts ?? createSharedPrompts();
   const reviewCounts = dependencies.reviewCounts ?? createSharedReviewCounter();
   return {
     id: pluginID,
@@ -294,75 +281,44 @@ export function createPlugin(
         directory,
       });
 
-      const intents = prompts.live;
-      // Survives compaction, which removes the person's turns from the history.
-      // A prompt whose time cannot be recorded fails: a later review could not
-      // tell that compaction removed it.
-      const recordInput = (sessionID: string) =>
-        context.storage.set(lastInputKey(sessionID), Date.now());
-      const lastInput = async (read: { sessionID: string; started: boolean }) => {
-        const time = await context.storage.get(lastInputKey(read.sessionID));
-        if (typeof time === "number") return { lastInput: time };
-        // A session an agent started is newer than these records.
-        return read.started ? { lastInput: 0 } : {};
-      };
-      const history = async (sessionID: string, live: LivePrompt | undefined) => ({
-        messages: await context.session.context({ sessionID }),
-        sessionID,
-        ...(live === undefined ? {} : { live }),
-      });
-      const conversation = async (input: { rootSessionID: string; senders: Senders }) => {
-        const sessionID = input.rootSessionID;
-        const { senders, incomplete, unreadable, started } = input.senders;
-        if (senders.length > 0 || unreadable) {
-          try {
-            if (unreadable) throw new Error("A sender could not be read.");
-            const merged = async (id: string) => ({
-              ...(await history(id, intents.get(id))),
-              ...(await lastInput({ sessionID: id, started: started.has(id) })),
-            });
-            const [own, ...others] = await withTimeout({
-              promise: Promise.all([
-                merged(sessionID),
-                ...senders.map((sender) => merged(sender.sessionID)),
-              ] as const),
-              ms: HISTORY_TIMEOUT_MS,
-              message: "Sender history timed out.",
-            });
-            const read = conversationWithSenders({ own, senders: others });
-            read.conversation.incomplete ||= incomplete;
-            return read;
-          } catch {
-            // What was not read could revoke anything, so nothing counts.
-            return { conversation: { turns: [], incomplete: true } };
-          }
-        }
-        const read = await readConversation({
+      const intents = new Map<string, LivePrompt>();
+      const conversation = (sessionID: string) =>
+        readConversation({
           latest: () => intents.get(sessionID),
           load: async (live) =>
             conversationFromMessages({
-              ...(await history(sessionID, live)),
+              messages: await context.session.context({ sessionID }),
+              sessionID,
               includeAssistant: configuration.conversation.includeAssistant,
+              ...(live === undefined ? {} : { live }),
             }),
         });
-        read.conversation.incomplete ||= incomplete;
-        return read;
+      const senderMessages = async (sessionID: string) => {
+        try {
+          return senderMessagesOf(
+            await withTimeout({
+              promise: context.session.get({ sessionID }),
+              ms: HISTORY_TIMEOUT_MS,
+              message: "Session lookup timed out.",
+            }),
+          );
+        } catch {
+          return unavailableSenderMessages();
+        }
+      };
+      const reviewContext = async (sessionID: string) => {
+        const [read, sender] = await Promise.all([
+          conversation(sessionID),
+          senderMessages(sessionID),
+        ]);
+        return { ...read, ...(sender === undefined ? {} : { senderMessages: sender }) };
       };
       // Subagent (child) sessions are prompted by the parent agent, not by the
       // person, so the person's intent is read from the root session.
       const rootSession = createRootSessionResolver(async (sessionID) =>
         parentIdentifier(await context.session.get({ sessionID })),
       );
-      const tracker = createIntentTracker({
-        rootSession,
-        senders: (rootSessionID) =>
-          findSenders({
-            rootSessionID,
-            session: (sessionID) => context.session.get({ sessionID }),
-          }),
-        conversation,
-        prompts: prompts.order,
-      });
+      const tracker = createIntentTracker({ rootSession, conversation: reviewContext });
       await reviewCounts.register(context);
       // The requesting session is counted at once; its root once the lookup
       // succeeds, which a slow or failing session store can delay.
@@ -403,15 +359,9 @@ export function createPlugin(
         }
       };
 
-      await context.session.hook("prompt", async (event) => {
+      await context.session.hook("prompt", (event) => {
         if (event.metadata?.synthetic || event.metadata?.ignored) return;
-        // First: a prompt that fails here must not count.
-        await recordInput(event.sessionID);
-        intents.set(event.sessionID, {
-          id: event.messageID,
-          text: event.prompt.text,
-          at: Date.now(),
-        });
+        intents.set(event.sessionID, { id: event.messageID, text: event.prompt.text });
         tracker.prompted(event.sessionID);
       });
 
@@ -459,7 +409,7 @@ export function createPlugin(
               }
             : {}),
         };
-        const reviewed = tracker.review(ask.sessionID, async (intent) =>
+        const { result: outcome } = await tracker.review(ask.sessionID, async (intent) =>
           reviewAsk({
             reviewer,
             request: {
@@ -470,10 +420,6 @@ export function createPlugin(
               toolCalls: await toolCalls(ask.sessionID),
             },
           }),
-        );
-        const outcome = await reviewed.then(
-          ({ result }) => result,
-          (error: unknown) => ({ kind: "failed" as const, error }),
         );
         void countReview({ sessionID: ask.sessionID, denied: outcome.kind !== "allow" });
         if (outcome.kind === "allow") return { effect: "allow", message: outcome.verdict.reason };
@@ -623,9 +569,6 @@ export function createPlugin(
       });
 
       await context.tool.hook("execute.after", async (event) => {
-        if (event.tool === "question" && event.status === "completed") {
-          await recordInput(event.sessionID);
-        }
         const key = callKey(event);
         const call = calls.get(key);
         calls.delete(key);

@@ -271,6 +271,19 @@ describe("RedactingReviewer", () => {
     expect(request.conversation?.turns[1]?.text).toContain("Credential?");
   });
 
+  it("redacts what the person typed in a sender", async () => {
+    const inner = recordingReviewer();
+    const reviewer = new RedactingReviewer({ reviewer: inner, patterns: [] });
+    const token = "ghp_" + "x".repeat(36);
+    await reviewer.review({
+      sessionID: "s",
+      action: "bash",
+      resource: {},
+      senderMessages: { note: "partial", exchanges: [{ assistant: null, user: `use ${token}` }] },
+    });
+    expect(JSON.stringify(inner.requests)).not.toContain(token);
+  });
+
   it("redacts the reviewer's reason before it reaches the agent", async () => {
     const reviewer = new RedactingReviewer({
       reviewer: {

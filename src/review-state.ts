@@ -20,7 +20,7 @@ export function reviewState(input: ReviewRequest): Record<string, unknown> {
   // An empty prompt (an attachment only) is no stated intent.
   const intent = input.userIntent?.trim();
   const conversation = input.conversation
-    ? boundedConversation(input.conversation.turns, input.conversation.limits)
+    ? boundedConversation(input.conversation.turns)
     : undefined;
   if (conversation && input.conversation) {
     conversation.incomplete ||= input.conversation.incomplete;
@@ -30,6 +30,7 @@ export function reviewState(input: ReviewRequest): Record<string, unknown> {
     resource: input.resource ?? null,
     userIntent: intent ? intent : null,
     ...(conversation ? { conversation } : {}),
+    ...(input.senderMessages ? { senderMessages: input.senderMessages } : {}),
     ...(input.toolCalls ? { toolCalls: input.toolCalls } : {}),
   };
 }

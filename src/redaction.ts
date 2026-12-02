@@ -1,6 +1,7 @@
 // cspell:words apikey pousr glpat
 import { type ConversationContext, mapQuestionAnswerStrings } from "./conversation.js";
 import type { Reviewer, ReviewRequest, ReviewVerdict } from "./reviewer.js";
+import type { SenderMessages } from "./sender-messages.js";
 import { isRecord } from "./shared.js";
 
 /**
@@ -168,6 +169,14 @@ export class RedactingReviewer implements Reviewer {
             },
           }),
       ...(input.userIntent === undefined ? {} : { userIntent: this.#redact(input.userIntent) }),
+      ...(input.senderMessages === undefined
+        ? {}
+        : {
+            senderMessages: redactedCopy({
+              value: input.senderMessages,
+              redact: this.#redact,
+            }) as SenderMessages,
+          }),
       ...(input.conversation === undefined
         ? {}
         : {

@@ -249,16 +249,11 @@ Set them only in configuration you trust: they can widen what is allowed.
   authorizes exactly the action it concretely names. `conversation.includeAssistant: true` adds the
   rest of the assistant text as untrusted context. Subagent sessions read the root session's
   conversation.
-- **Senders.** A session whose metadata lists senders (`sessions.senders`, written by a plugin that
-  sends agent-written messages between top-level sessions) is also judged by what the person told
-  up to 8 senders, their own senders included. Their turns and the session's are merged in time
-  order into one window of 16 turns / 24,000 characters, without extra assistant text; a sender's
-  turns name its session in `senderSession`. Leaving a turn out, or losing the person's input to
-  compaction, drops everything older in every session, so a revocation is never lost while the
-  permission it revokes is kept. A missing sender or a subagent adds nothing. When a sender
-  cannot be read, or there are more than 8, no turns count at all. Both mark the conversation
-  incomplete. The message itself
-  never authorizes anything.
+- **`senderMessages`**, for a session that another session's agent messaged: up to 3 recent messages
+  the person typed in the sender, each with the assistant text before it, as Codex shows them. The
+  plugin that delivers the message stores this snapshot in the target's metadata (`sessions.sender`)
+  at delivery, and the next delivery replaces it; the sender is not read again. A note beside it
+  says that it is partial and transfers no permission. The delivered message is not a user turn.
 - **`toolCalls`**: the requesting session's own tool calls since its latest user message, inputs
   only, never results (tool output is where injected text comes from). Lookups (`read`, `glob`,
   `grep`, `list`, `lsp`, `question`, `todowrite`, `skill`) are left out; the newest 20 calls within

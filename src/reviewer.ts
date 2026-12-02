@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import type { ConversationContext, ToolCallContext } from "./conversation.js";
 import { conversationInstructions, reviewState } from "./review-state.js";
+import type { SenderMessages } from "./sender-messages.js";
 import { isRecord } from "./shared.js";
 
 /**
@@ -15,6 +16,7 @@ export type ReviewRequest = {
   resource: unknown;
   userIntent?: string;
   conversation?: ConversationContext;
+  senderMessages?: SenderMessages;
   /** The requesting session's own tool calls since its latest user message. */
   toolCalls?: ToolCallContext;
 };
