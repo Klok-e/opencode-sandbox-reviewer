@@ -296,16 +296,15 @@ export function createPlugin(
 
       const intents = prompts.live;
       // Survives compaction, which removes the person's turns from the history.
-      const recordInput = async (sessionID: string) => {
-        try {
-          await context.storage.set(lastInputKey(sessionID), Date.now());
-        } catch (error) {
-          process.stderr.write(`${pluginID}: could not record a prompt time: ${String(error)}\n`);
-        }
-      };
-      const lastInput = async (sessionID: string) => {
-        const time = await context.storage.get(lastInputKey(sessionID));
-        return typeof time === "number" ? { lastInput: time } : {};
+      // A prompt whose time cannot be recorded fails: a later review could not
+      // tell that compaction removed it.
+      const recordInput = (sessionID: string) =>
+        context.storage.set(lastInputKey(sessionID), Date.now());
+      const lastInput = async (read: { sessionID: string; started: boolean }) => {
+        const time = await context.storage.get(lastInputKey(read.sessionID));
+        if (typeof time === "number") return { lastInput: time };
+        // A session an agent started is newer than these records.
+        return read.started ? { lastInput: 0 } : {};
       };
       const history = async (sessionID: string, live: LivePrompt | undefined) => ({
         messages: await context.session.context({ sessionID }),
@@ -314,13 +313,13 @@ export function createPlugin(
       });
       const conversation = async (input: { rootSessionID: string; senders: Senders }) => {
         const sessionID = input.rootSessionID;
-        const { senders } = input.senders;
-        let withSenders: ReturnType<typeof conversationWithSenders> | undefined;
-        if (senders.length > 0) {
+        const { senders, incomplete, unreadable, started } = input.senders;
+        if (senders.length > 0 || unreadable) {
           try {
+            if (unreadable) throw new Error("A sender could not be read.");
             const merged = async (id: string) => ({
               ...(await history(id, intents.get(id))),
-              ...(await lastInput(id)),
+              ...(await lastInput({ sessionID: id, started: started.has(id) })),
             });
             const [own, ...others] = await withTimeout({
               promise: Promise.all([
@@ -330,23 +329,23 @@ export function createPlugin(
               ms: HISTORY_TIMEOUT_MS,
               message: "Sender history timed out.",
             });
-            withSenders = conversationWithSenders({ own, senders: others });
+            const read = conversationWithSenders({ own, senders: others });
+            read.conversation.incomplete ||= incomplete;
+            return read;
           } catch {
-            // A revocation could be in what was not read, so no sender counts.
+            // What was not read could revoke anything, so nothing counts.
+            return { conversation: { turns: [], incomplete: true } };
           }
         }
-        const read =
-          withSenders ??
-          (await readConversation({
-            latest: () => intents.get(sessionID),
-            load: async (live) =>
-              conversationFromMessages({
-                ...(await history(sessionID, live)),
-                includeAssistant: configuration.conversation.includeAssistant,
-              }),
-          }));
-        read.conversation.incomplete ||=
-          input.senders.incomplete || (senders.length > 0 && withSenders === undefined);
+        const read = await readConversation({
+          latest: () => intents.get(sessionID),
+          load: async (live) =>
+            conversationFromMessages({
+              ...(await history(sessionID, live)),
+              includeAssistant: configuration.conversation.includeAssistant,
+            }),
+        });
+        read.conversation.incomplete ||= incomplete;
         return read;
       };
       // Subagent (child) sessions are prompted by the parent agent, not by the
@@ -404,7 +403,7 @@ export function createPlugin(
         }
       };
 
-      await context.session.hook("prompt", (event) => {
+      await context.session.hook("prompt", async (event) => {
         if (event.metadata?.synthetic || event.metadata?.ignored) return;
         intents.set(event.sessionID, {
           id: event.messageID,
@@ -412,7 +411,7 @@ export function createPlugin(
           at: Date.now(),
         });
         tracker.prompted(event.sessionID);
-        void recordInput(event.sessionID);
+        await recordInput(event.sessionID);
       });
 
       await context.tool.transform((editor) => {
@@ -620,7 +619,7 @@ export function createPlugin(
 
       await context.tool.hook("execute.after", async (event) => {
         if (event.tool === "question" && event.status === "completed") {
-          void recordInput(event.sessionID);
+          await recordInput(event.sessionID);
         }
         const key = callKey(event);
         const call = calls.get(key);

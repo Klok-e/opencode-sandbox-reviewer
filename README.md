@@ -255,8 +255,9 @@ Set them only in configuration you trust: they can widen what is allowed.
   order into one window of 16 turns / 24,000 characters, without extra assistant text; a sender's
   turns name its session in `senderSession`. Leaving a turn out, or losing the person's input to
   compaction, drops everything older in every session, so a revocation is never lost while the
-  permission it revokes is kept. A missing sender or a subagent adds nothing; a sender history that
-  cannot be read means no sender counts. Both mark the conversation incomplete. The message itself
+  permission it revokes is kept. A missing sender or a subagent adds nothing. When a sender
+  cannot be read, or there are more than 8, no turns count at all. Both mark the conversation
+  incomplete. The message itself
   never authorizes anything.
 - **`toolCalls`**: the requesting session's own tool calls since its latest user message, inputs
   only, never results (tool output is where injected text comes from). Lookups (`read`, `glob`,

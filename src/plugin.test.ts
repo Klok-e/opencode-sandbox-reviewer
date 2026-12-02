@@ -860,7 +860,7 @@ describe("sandbox reviewer plugin", () => {
     expect(host.review).toHaveBeenLastCalledWith(expect.objectContaining({ userIntent: "go" }));
   });
 
-  it("counts no sender when one's history cannot be read", async () => {
+  it("counts nothing when a sender's history cannot be read", async () => {
     const host = fixture();
     await host.setup();
     host.context.session.get.mockImplementation((async (input: { sessionID: string }) => ({
@@ -876,7 +876,7 @@ describe("sandbox reviewer plugin", () => {
     await host.evaluate(askEvent());
     expect(host.review).toHaveBeenCalledWith(
       expect.objectContaining({
-        conversation: { turns: [{ role: "user", text: "own" }], incomplete: true },
+        conversation: { turns: [], incomplete: true },
       }),
     );
   });

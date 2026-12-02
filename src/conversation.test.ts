@@ -852,6 +852,10 @@ const said = (text: string, created: number) => ({ type: "user", text, time: { c
 const textsOf = (input: Parameters<typeof conversationWithSenders>[0]) =>
   conversationWithSenders(input).conversation.turns.map((turn) => turn.text);
 
+/** The ID OpenCode gives a message submitted at `time`. */
+const idAt = (time: number) =>
+  `msg_${((time % 2 ** 36) * 4_096).toString(16).padStart(12, "0")}xyz`;
+
 describe("conversationWithSenders", () => {
   it("labels the sender's prompts and never counts the agent-written message", () => {
     const { userIntent, conversation } = conversationWithSenders({
@@ -878,6 +882,23 @@ describe("conversationWithSenders", () => {
     ).toEqual(["go ahead", "stop"]);
   });
 
+  it("orders by when a prompt was written, not by when a busy session received it", () => {
+    const at = 1_796_246_000_000;
+    expect(
+      textsOf({
+        own: own([{ ...said("go push", at + 20_000), id: idAt(at + 10_000) }]),
+        senders: [sender([{ ...said("stop", at + 15_100), id: idAt(at + 15_000) }])],
+      }),
+    ).toEqual(["go push", "stop"]);
+    // A fork's copy has a newer ID than its message.
+    expect(
+      textsOf({
+        own: own([{ ...said("go push", at), id: idAt(at + 90_000) }]),
+        senders: [sender([said("stop", at + 1)])],
+      }),
+    ).toEqual(["go push", "stop"]);
+  });
+
   it("never keeps a permission older than a turn it left out", () => {
     const chatter = Array.from({ length: 16 }, (_, index) => said("chat", 10 + index));
     const input = {
@@ -901,7 +922,10 @@ describe("conversationWithSenders", () => {
     const compacted = [{ type: "compaction", time: { created: 9 } }];
     const senders = [sender([said("push", 1), said("pull", 5)])];
     expect(textsOf({ own: own(compacted, 3), senders })).toEqual(["pull"]);
-    expect(textsOf({ own: own(compacted), senders })).toEqual(["push", "pull"]);
+    expect(textsOf({ own: own(compacted, 0), senders })).toEqual(["push", "pull"]);
+    expect(textsOf({ own: own(compacted), senders })).toEqual([]);
+    const failed = [{ type: "compaction", status: "failed", time: { created: 9 } }];
+    expect(textsOf({ own: own(failed), senders })).toEqual(["push", "pull"]);
     // Input since the compaction says nothing about when the lost input was.
     expect(textsOf({ own: own([...compacted, said("go", 12)], 12), senders })).toEqual(["go"]);
   });

@@ -80,7 +80,10 @@ type SessionMessages = {
 };
 
 type MergedMessages = Omit<SessionMessages, "includeAssistant"> & {
-  /** When the person last wrote in the session, if known, whether or not the history still has it. */
+  /**
+   * When the person last wrote in the session, whether or not the history
+   * still has it: 0 for never, absent for unknown.
+   */
   lastInput?: number;
 };
 
@@ -105,7 +108,7 @@ export function conversationWithSenders(input: {
       incomplete: history.incomplete,
       omittedUntil: Math.max(
         history.omittedUntil,
-        compactedAt === undefined ? 0 : Math.min(lastInput ?? 0, compactedAt),
+        compactedAt === undefined ? 0 : Math.min(lastInput ?? compactedAt, compactedAt),
       ),
     };
   });
@@ -137,18 +140,20 @@ function turnsFromMessages(input: SessionMessages): {
   let incomplete = false;
   let omittedUntil = 0;
   let compactedAt: number | undefined;
-  let latest = 0;
   const turns: ConversationTurn[] = [];
   const times: number[] = [];
   const replies = createReplyTracker();
   for (const message of withLivePrompt({ messages, live: input.live })) {
     if (!isRecord(message)) continue;
     if (message.sessionID !== undefined && message.sessionID !== input.sessionID) continue;
-    latest = Math.max(latest, timeOf(message, "created") ?? 0);
+    const written = writtenAt(message);
     const parts = message.content;
     if (hasCompaction({ message, parts })) {
       incomplete = true;
-      compactedAt = latest;
+      // One still running or failed removed nothing.
+      if (message.status === undefined || message.status === "completed") {
+        compactedAt = Math.max(compactedAt ?? 0, timeOf(message, "created") ?? Infinity);
+      }
       replies.forget();
       continue;
     }
@@ -160,16 +165,14 @@ function turnsFromMessages(input: SessionMessages): {
       askedQuestion: hasQuestionCall(parts),
       included: turn,
     });
-    while (times.length < turns.length) times.push(latest);
+    while (times.length < turns.length) times.push(written);
     const answerContext = questionTurns({ message, parts });
     turns.push(...answerContext.turns);
     incomplete ||= answerContext.incomplete;
-    // An answer counts from when it was given, which is after it was asked.
-    if (answerContext.turns.length > 0 || answerContext.incomplete) {
-      latest = Math.max(latest, answeredAt(parts));
-    }
-    if (answerContext.incomplete) omittedUntil = latest;
-    while (times.length < turns.length) times.push(latest);
+    // An answer counts from when it was given, not from when it was asked.
+    const answered = Math.max(written, answeredAt(parts));
+    if (answerContext.incomplete) omittedUntil = Math.max(omittedUntil, answered);
+    while (times.length < turns.length) times.push(answered);
   }
   return { turns, times, incomplete, omittedUntil, compactedAt };
 }
@@ -177,6 +180,25 @@ function turnsFromMessages(input: SessionMessages): {
 function timeOf(value: Record<string, unknown>, key: "created" | "completed"): number | undefined {
   const time = isRecord(value.time) ? value.time[key] : undefined;
   return typeof time === "number" ? time : undefined;
+}
+
+const ID_TIME_RANGE_MS = 2 ** 36;
+const MAX_DELIVERY_LAG_MS = 30 * 24 * 60 * 60 * 1_000;
+
+/**
+ * When a message was written. `time.created` is its delivery, which a busy
+ * session delays; its ID holds the submission time, whose upper bits are cut
+ * off. The ID of a copy in a fork is newer than the message, so it is not used.
+ */
+function writtenAt(message: Record<string, unknown>): number {
+  const created = timeOf(message, "created");
+  if (created === undefined) return 0;
+  const digits =
+    typeof message.id === "string" ? /^msg_([0-9a-f]{12})/.exec(message.id)?.[1] : undefined;
+  if (digits === undefined) return created;
+  const submitted = Math.floor(Number.parseInt(digits, 16) / 4_096);
+  const lag = (((created - submitted) % ID_TIME_RANGE_MS) + ID_TIME_RANGE_MS) % ID_TIME_RANGE_MS;
+  return lag <= MAX_DELIVERY_LAG_MS ? created - lag : created;
 }
 
 /** When the latest of a message's questions was answered, or 0. */

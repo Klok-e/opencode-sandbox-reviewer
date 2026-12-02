@@ -5,7 +5,8 @@ import { findSenders, MAX_SENDERS } from "./session-senders.js";
 function sessions(input: Record<string, { senders?: unknown; parentID?: string }>) {
   return async (sessionID: string) => {
     const session = input[sessionID];
-    if (session === undefined) throw new Error("Session not found.");
+    if (session === undefined)
+      throw Object.assign(new Error("gone"), { _tag: "SessionNotFoundError" });
     const { senders, parentID } = session;
     return {
       id: sessionID,
@@ -20,26 +21,32 @@ const find = (input: Parameters<typeof sessions>[0]) =>
 
 describe("findSenders", () => {
   it("finds none in an ordinary session, whatever other metadata it has", async () => {
-    await expect(find({ root: {} })).resolves.toEqual({ senders: [], incomplete: false });
+    await expect(find({ root: {} })).resolves.toMatchObject({
+      senders: [],
+      incomplete: false,
+      unreadable: false,
+    });
     await expect(
       findSenders({
         rootSessionID: "root",
         session: async () => ({ id: "root", metadata: { other: 1 } }),
       }),
-    ).resolves.toEqual({ senders: [], incomplete: false });
+    ).resolves.toMatchObject({ senders: [], incomplete: false, unreadable: false });
   });
 
   it("follows the senders of senders", async () => {
-    await expect(find({ root: { senders: ["a"] }, a: { senders: ["b"] }, b: {} })).resolves.toEqual(
-      {
-        senders: [{ sessionID: "a" }, { sessionID: "b" }],
-        incomplete: false,
-      },
-    );
+    await expect(
+      find({ root: { senders: ["a"] }, a: { senders: ["b"] }, b: {} }),
+    ).resolves.toMatchObject({
+      senders: [{ sessionID: "a" }, { sessionID: "b" }],
+      incomplete: false,
+    });
   });
 
   it("stops at a cycle", async () => {
-    await expect(find({ root: { senders: ["a"] }, a: { senders: ["root"] } })).resolves.toEqual({
+    await expect(
+      find({ root: { senders: ["a"] }, a: { senders: ["root"] } }),
+    ).resolves.toMatchObject({
       senders: [{ sessionID: "a" }],
       incomplete: false,
     });
@@ -52,16 +59,28 @@ describe("findSenders", () => {
         child: { parentID: "a" },
         a: {},
       }),
-    ).resolves.toEqual({ senders: [{ sessionID: "a" }], incomplete: true });
+    ).resolves.toMatchObject({ senders: [{ sessionID: "a" }], incomplete: true });
   });
 
-  it("gives malformed records no authority", async () => {
+  it("cannot read malformed records", async () => {
     for (const senders of [{ a: [] }, [1], "a"]) {
-      await expect(find({ root: { senders }, a: {} })).resolves.toEqual({
+      await expect(find({ root: { senders }, a: {} })).resolves.toMatchObject({
         senders: [],
-        incomplete: true,
+        unreadable: true,
       });
     }
+  });
+
+  it("tells a sender that failed to load from one that is gone", async () => {
+    const result = await findSenders({
+      rootSessionID: "root",
+      session: async (sessionID) => {
+        if (sessionID !== "root") throw new Error("busy");
+        return { id: "root", metadata: { sessions: { senders: ["a"], started: true } } };
+      },
+    });
+    expect(result).toMatchObject({ senders: [], unreadable: true });
+    expect([...result.started]).toEqual(["root"]);
   });
 
   it("follows a limited number of senders", async () => {
@@ -71,6 +90,6 @@ describe("findSenders", () => {
       ...Object.fromEntries(names.map((name) => [name, {}])),
     });
     expect(result.senders).toHaveLength(MAX_SENDERS);
-    expect(result.incomplete).toBe(true);
+    expect(result.unreadable).toBe(true);
   });
 });

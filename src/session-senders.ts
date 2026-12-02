@@ -2,7 +2,7 @@ import * as z from "zod/mini";
 
 import { HISTORY_TIMEOUT_MS } from "./conversation.js";
 import { parentIdentifier } from "./session-root.js";
-import { withTimeout } from "./shared.js";
+import { isRecord, withTimeout } from "./shared.js";
 
 /** Senders followed for one review, those of senders included. */
 export const MAX_SENDERS = 8;
@@ -10,18 +10,29 @@ export const MAX_SENDERS = 8;
 export type Senders = {
   /** Sessions whose person authorized messages an agent sent from them. */
   senders: { sessionID: string }[];
-  /** A sender was left out or could not be read. */
+  /** A sender is gone or is a subagent; it adds nothing. */
   incomplete: boolean;
+  /** Not every sender could be read, so a revocation could be missing. */
+  unreadable: boolean;
+  /** The sessions among the root and its senders that an agent started. */
+  started: ReadonlySet<string>;
 };
 
 const metadataSchema = z.object({
-  sessions: z.optional(z.object({ senders: z.optional(z.array(z.string())) })),
+  sessions: z.optional(
+    z.object({ senders: z.optional(z.array(z.string())), started: z.optional(z.boolean()) }),
+  ),
 });
 
 const sessionSchema = z.object({ metadata: z.optional(z.nullable(metadataSchema)) });
 
-function recordedSenders(session: unknown): string[] {
-  return sessionSchema.parse(session).metadata?.sessions?.senders ?? [];
+function sessionRecord(session: unknown): { senders: string[]; started: boolean } {
+  const sessions = sessionSchema.parse(session).metadata?.sessions;
+  return { senders: sessions?.senders ?? [], started: sessions?.started ?? false };
+}
+
+function isNotFound(error: unknown): boolean {
+  return isRecord(error) && (error._tag ?? error.name) === "SessionNotFoundError";
 }
 
 /**
@@ -38,6 +49,7 @@ export async function findSenders(input: {
   session(sessionID: string): Promise<unknown>;
 }): Promise<Senders> {
   const found = new Set<string>();
+  const started = new Set<string>();
   let incomplete = false;
   const read = (sessionID: string) =>
     withTimeout({
@@ -45,34 +57,38 @@ export async function findSenders(input: {
       ms: HISTORY_TIMEOUT_MS,
       message: "Session lookup timed out.",
     });
-  const follow = async (session: unknown): Promise<void> => {
-    let senders: string[];
-    try {
-      senders = recordedSenders(session);
-    } catch {
-      incomplete = true;
-      return;
-    }
-    for (const sessionID of senders) {
+  const follow = async (reached: { sessionID: string; session: unknown }): Promise<void> => {
+    const record = sessionRecord(reached.session);
+    if (record.started) started.add(reached.sessionID);
+    for (const sessionID of record.senders) {
       if (sessionID === input.rootSessionID || found.has(sessionID)) continue;
-      if (found.size === MAX_SENDERS) {
-        incomplete = true;
-        return;
-      }
+      if (found.size === MAX_SENDERS) throw new Error("Too many senders.");
+      let session: unknown;
       try {
-        const next = await read(sessionID);
-        if (parentIdentifier(next) !== undefined) throw new Error("The sender is a subagent.");
-        found.add(sessionID);
-        await follow(next);
-      } catch {
+        session = await read(sessionID);
+      } catch (error) {
+        if (!isNotFound(error)) throw error;
         incomplete = true;
+        continue;
       }
+      if (parentIdentifier(session) !== undefined) {
+        incomplete = true;
+        continue;
+      }
+      found.add(sessionID);
+      await follow({ sessionID, session });
     }
   };
+  let unreadable = false;
   try {
-    await follow(await read(input.rootSessionID));
+    await follow({ sessionID: input.rootSessionID, session: await read(input.rootSessionID) });
   } catch {
-    incomplete = true;
+    unreadable = true;
   }
-  return { senders: [...found].map((sessionID) => ({ sessionID })), incomplete };
+  return {
+    senders: [...found].map((sessionID) => ({ sessionID })),
+    incomplete,
+    unreadable,
+    started,
+  };
 }
