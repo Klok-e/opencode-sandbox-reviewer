@@ -61,7 +61,7 @@ more reviews for less time lost on misdiagnosed failures.
 | Writes             | The workspace, `TMPDIR` (`/tmp/claude`), the Claude Code scratch directory `/tmp/claude-<uid>` when it is your own real directory, and the caches that exist of `~/.cargo`, `~/.rustup`, `~/.cache`, `~/.npm`, `~/.local/share/pnpm`, `~/.local/share/uv` |
 | Protected files    | `opencode.json(c)`, `.opencode/`, `AGENTS.md`, `.envrc`, `.git/hooks`, `.git/config`, shell start-up files, plus the runtime's own list (`.vscode/`, `.mcp.json`, `.gitconfig`, …)                                                                        |
 | Network            | None                                                                                                                                                                                                                                                      |
-| Devices            | A minimal `/dev`; with `gpu`, also the GPU render nodes                                                                                                                                                                                                   |
+| Devices            | A minimal `/dev`; with `gpu`, also the GPU render nodes; with `kfd`, also `/dev/kfd`                                                                                                                                                                      |
 
 ```jsonc
 {
@@ -70,6 +70,7 @@ more reviews for less time lost on misdiagnosed failures.
     "denyWrite": ["secrets/"],
     "allowedDomains": ["registry.npmjs.org", "*.crates.io"],
     "gpu": false,
+    "kfd": false,
   },
 }
 ```
@@ -87,6 +88,9 @@ more reviews for less time lost on misdiagnosed failures.
   so the plugin adds the binds to srt's bwrap command line after its `/dev` mount; if a sandbox
   runtime update changes that command line, a command with `gpu` on fails instead of running
   without the GPU.
+- `kfd: true` binds AMD's compute device, `/dev/kfd`, when the host has it. ROCm programs such as
+  PyTorch need it together with `gpu`. It exposes another kernel driver interface to sandboxed
+  commands, so the same caution applies, and it fails the same way.
 - **How a command is sandboxed.** OpenCode's `shell.create.before` hook runs before its permission
   check, so the plugin leaves the command text alone and swaps only the shell: a generated script,
   named `bash`, that checks it received the command it was made for and then runs the sandboxed
@@ -146,11 +150,11 @@ so repeat any of them you want to keep:
 - A worktree uses its own settings file. Trusting a repository therefore lets its sandboxed commands
   choose settings for later sessions: they can create a worktree, or register a directory they can
   write as one, with a settings file they wrote.
-- It may hold only these three lists, `sandbox.gpu`, and `reviewer.instructions`; paths expand as the
-  global ones do, relative to the project. The lists are added to the global lists, so a project
-  cannot drop your global `denyWrite`. `sandbox.gpu` turns the GPU on for the project's commands; a
-  project cannot turn off a global `gpu: true`. `reviewer.instructions` replaces the global or default instructions
-  whole (see [Policy](#policy)), within the global `reviewer.maxInstructionsChars` and
+- It may hold only these three lists, `sandbox.gpu`, `sandbox.kfd`, and `reviewer.instructions`;
+  paths expand as the global ones do, relative to the project. The lists are added to the global
+  lists, so a project cannot drop your global `denyWrite`. `sandbox.gpu` and `sandbox.kfd` turn the
+  devices on for the project's commands; a project cannot turn off a global `true`.
+  `reviewer.instructions` replaces the global or default instructions whole (see [Policy](#policy)), within the global `reviewer.maxInstructionsChars` and
   `reviewer.maxInputBytes`.
 - The project's `allowedDomains` apply to that project's commands only: each command gets its own
   allow list in the sandbox's proxy, under a random ID, removed when the command ends.
@@ -318,6 +322,7 @@ conversation are never written. The file is opened without following symlinks an
 | `sandbox.denyWrite`             | `[]`                                 |
 | `sandbox.allowedDomains`        | `[]`                                 |
 | `sandbox.gpu`                   | `false`                              |
+| `sandbox.kfd`                   | `false`                              |
 | `trustedProjects`               | `[]`                                 |
 | `unreviewedTools`               | `[]`                                 |
 

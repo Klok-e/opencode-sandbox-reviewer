@@ -91,6 +91,7 @@ export async function loadProjectConfiguration(input: {
     denyWrite: settings.denyWrite.map(expand),
     allowedDomains: settings.allowedDomains,
     gpu: settings.gpu,
+    kfd: settings.kfd,
   };
   let instructions: string | undefined;
   try {

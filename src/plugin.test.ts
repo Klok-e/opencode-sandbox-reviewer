@@ -142,6 +142,7 @@ describe("sandbox reviewer plugin", () => {
       denyWrite: [],
       allowedDomains: ["example.org"],
       gpu: false,
+      kfd: false,
     };
     const host = fixture({ options: { sandbox: configuration } });
     await host.setup();
@@ -206,7 +207,7 @@ describe("sandbox reviewer plugin", () => {
       cwd: join(host.directory, "nested"),
       shell,
       directory: host.directory,
-      configuration: { allowWrite: [], denyWrite: [], allowedDomains: [], gpu: false },
+      configuration: { allowWrite: [], denyWrite: [], allowedDomains: [], gpu: false, kfd: false },
       commandDomains: [],
     });
     expect(host.assert).not.toHaveBeenCalled();
@@ -218,13 +219,14 @@ describe("sandbox reviewer plugin", () => {
     mkdirSync(join(directory, ".opencode"));
     writeFileSync(
       join(directory, ".opencode", "sandbox-reviewer.jsonc"),
-      '{ "sandbox": { "allowWrite": ["out"], "denyWrite": ["out/keep"], "allowedDomains": ["crates.io"], "gpu": true } }',
+      '{ "sandbox": { "allowWrite": ["out"], "denyWrite": ["out/keep"], "allowedDomains": ["crates.io"], "gpu": true, "kfd": true } }',
     );
     const global = {
       allowWrite: ["/g"],
       denyWrite: [],
       allowedDomains: ["example.org"],
       gpu: false,
+      kfd: false,
     };
     const host = fixture({
       directory,
@@ -238,6 +240,7 @@ describe("sandbox reviewer plugin", () => {
     expect(host.tool.description).toContain(
       "The GPU render nodes (/dev/dri/renderD*) are available",
     );
+    expect(host.tool.description).toContain("AMD's compute device (/dev/kfd) is available.");
 
     await host.before(shellCall());
     await host.shellBefore({ command, cwd: directory, shell });
@@ -248,29 +251,30 @@ describe("sandbox reviewer plugin", () => {
           denyWrite: [join(directory, "out", "keep")],
           allowedDomains: ["example.org"],
           gpu: true,
+          kfd: true,
         },
         commandDomains: ["crates.io"],
       }),
     );
   });
 
-  it("keeps a global gpu on when a trusted project turns it off", async () => {
+  it("keeps a global gpu and kfd on when a trusted project turns them off", async () => {
     const directory = testProjectDirectory();
     onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
     mkdirSync(join(directory, ".opencode"));
     writeFileSync(
       join(directory, ".opencode", "sandbox-reviewer.jsonc"),
-      '{ "sandbox": { "gpu": false } }',
+      '{ "sandbox": { "gpu": false, "kfd": false } }',
     );
     const host = fixture({
       directory,
-      options: { sandbox: { gpu: true }, trustedProjects: [dirname(directory)] },
+      options: { sandbox: { gpu: true, kfd: true }, trustedProjects: [dirname(directory)] },
     });
     await host.setup();
     await host.before(shellCall());
     await host.shellBefore({ command, cwd: directory, shell });
     expect(host.sandbox.wrap).toHaveBeenCalledWith(
-      expect.objectContaining({ configuration: expect.objectContaining({ gpu: true }) }),
+      expect.objectContaining({ configuration: expect.objectContaining({ gpu: true, kfd: true }) }),
     );
   });
 
@@ -318,7 +322,13 @@ describe("sandbox reviewer plugin", () => {
     await host.shellBefore({ command, cwd: directory, shell });
     expect(host.sandbox.wrap).toHaveBeenCalledWith(
       expect.objectContaining({
-        configuration: { allowWrite: [], denyWrite: [], allowedDomains: [], gpu: false },
+        configuration: {
+          allowWrite: [],
+          denyWrite: [],
+          allowedDomains: [],
+          gpu: false,
+          kfd: false,
+        },
         commandDomains: [],
       }),
     );

@@ -41,6 +41,8 @@ export type PluginConfiguration = {
     allowedDomains: string[];
     /** Whether sandboxed commands get the GPU render nodes, `/dev/dri/renderD*`. */
     gpu: boolean;
+    /** Whether sandboxed commands get AMD's compute device, `/dev/kfd`. */
+    kfd: boolean;
   };
   /**
    * Directories whose projects' `.opencode/sandbox-reviewer.jsonc` is loaded,
@@ -100,6 +102,7 @@ export const sandboxSettingsSchema = z.strictObject({
   denyWrite: z.optional(pathListSchema),
   allowedDomains: z.optional(pathListSchema),
   gpu: z.optional(z.boolean()),
+  kfd: z.optional(z.boolean()),
 });
 
 const pluginConfigurationSchema = z.strictObject({
@@ -186,7 +189,7 @@ export function parsePluginConfiguration(input: { options: unknown }): PluginCon
   };
 }
 
-/** Parsed sandbox settings with the missing lists empty and the GPU off. */
+/** Parsed sandbox settings with the missing lists empty and the devices off. */
 export function sandboxSettings(
   input: z.infer<typeof sandboxSettingsSchema> | undefined,
 ): PluginConfiguration["sandbox"] {
@@ -195,6 +198,7 @@ export function sandboxSettings(
     denyWrite: input?.denyWrite ?? [],
     allowedDomains: input?.allowedDomains ?? [],
     gpu: input?.gpu ?? false,
+    kfd: input?.kfd ?? false,
   };
 }
 

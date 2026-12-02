@@ -235,7 +235,7 @@ async function isDirectory(path: string): Promise<boolean> {
  * The host's GPU render nodes. They allow rendering and compute, but not
  * display control, which needs the primary `card*` nodes.
  */
-export async function gpuRenderNodes(directory = join("/dev", "dri")): Promise<string[]> {
+async function gpuRenderNodes(directory: string): Promise<string[]> {
   try {
     return (await readdir(directory))
       .filter((name) => /^renderD\d+$/.test(name))
@@ -244,6 +244,18 @@ export async function gpuRenderNodes(directory = join("/dev", "dri")): Promise<s
   } catch {
     return [];
   }
+}
+
+/** The host devices the settings give sandboxed commands; a missing one is left out. */
+export async function sandboxDevices(input: {
+  configuration: { gpu: boolean; kfd: boolean };
+  directory?: string;
+}): Promise<string[]> {
+  const { configuration, directory = "/dev" } = input;
+  const devices = configuration.gpu ? await gpuRenderNodes(join(directory, "dri")) : [];
+  const kfd = join(directory, "kfd");
+  if (configuration.kfd && (await exists(kfd))) devices.push(kfd);
+  return devices;
 }
 
 /**
@@ -294,7 +306,7 @@ function shellWords(line: string): { word: string; end: number }[] {
 /** For `withDevices`: srt's command line is not shaped as the plugin expects. */
 function unexpectedSandboxCommandLine(): never {
   throw new Error(
-    "opencode-sandbox-reviewer: sandbox.gpu cannot give the command the GPU, because the sandbox runtime's command line no longer mounts `--dev /dev` where the plugin expects it. Turn sandbox.gpu off, or update the plugin for this sandbox runtime.",
+    "opencode-sandbox-reviewer: the command cannot get its devices (sandbox.gpu, sandbox.kfd), because the sandbox runtime's command line no longer mounts `--dev /dev` where the plugin expects it. Turn those settings off, or update the plugin for this sandbox runtime.",
   );
 }
 
@@ -651,9 +663,8 @@ export function createSandboxDriver(): SandboxDriver {
       let directory: string;
       let sandboxed: string[];
       try {
-        sandboxed = input.configuration.gpu
-          ? withDevices({ argv, devices: await gpuRenderNodes() })
-          : [...argv];
+        const devices = await sandboxDevices({ configuration: input.configuration });
+        sandboxed = withDevices({ argv, devices });
         directory = await mkdtemp(join(root, "call-"));
         if (networkID !== undefined) {
           SandboxManager.registerCommandNetworkLists(networkID, {

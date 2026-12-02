@@ -87,6 +87,7 @@ function sandboxDescription(input: {
   directory: string;
   allowedDomains: string[];
   gpu: boolean;
+  kfd: boolean;
   project: ProjectConfiguration;
 }): string {
   const domains = [...new Set([...input.allowedDomains, ...input.project.sandbox.allowedDomains])];
@@ -108,6 +109,7 @@ function sandboxDescription(input: {
           "The GPU render nodes (/dev/dri/renderD*) are available, so Vulkan and OpenGL can use the GPU.",
         ]
       : []),
+    ...(input.kfd ? ["AMD's compute device (/dev/kfd) is available."] : []),
     'When a needed command fails because of the sandbox ("Read-only file system" or "Permission denied" on such a path, a lock or socket error, or a network error), run it again with unsandboxed: true.',
     "If a failure could be the sandbox and the cause is unclear, retry once with unsandboxed: true before investigating it further; do not work around the sandbox by moving files or changing tool settings.",
     ...(input.project.warning === undefined
@@ -264,6 +266,7 @@ export function createPlugin(
         allowWrite: [...configuration.sandbox.allowWrite, ...project.sandbox.allowWrite],
         denyWrite: [...configuration.sandbox.denyWrite, ...project.sandbox.denyWrite],
         gpu: configuration.sandbox.gpu || project.sandbox.gpu,
+        kfd: configuration.sandbox.kfd || project.sandbox.kfd,
       };
       const reviewer = dependencies.createReviewer({
         configuration:
@@ -347,6 +350,7 @@ export function createPlugin(
             directory,
             allowedDomains: configuration.sandbox.allowedDomains,
             gpu: sandboxConfiguration.gpu,
+            kfd: sandboxConfiguration.kfd,
             project,
           })}`;
         });

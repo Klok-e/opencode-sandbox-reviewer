@@ -9,8 +9,8 @@ import {
   createCommandTracker,
   ensureSandboxTmp,
   expandPath,
-  gpuRenderNodes,
   quarantineCreated,
+  sandboxDevices,
   sandboxPaths,
   shellQuote,
   withDevices,
@@ -19,7 +19,7 @@ import {
 import { testProjectDirectory } from "./test-directory.js";
 
 const exec = promisify(execFile);
-const configuration = { allowWrite: [], denyWrite: [], allowedDomains: [], gpu: false };
+const configuration = { allowWrite: [], denyWrite: [], allowedDomains: [], gpu: false, kfd: false };
 
 function testDirectory() {
   const directory = testProjectDirectory();
@@ -58,6 +58,7 @@ describe("sandboxPaths", () => {
         denyWrite: ["~/shared/locked", "build/private", "~/.bashrc", "~/shared-other/config"],
         allowedDomains: [],
         gpu: false,
+        kfd: false,
       },
     });
     expect(paths.allowWrite).toEqual([workspace, cache, shared, build]);
@@ -87,6 +88,7 @@ describe("sandboxPaths", () => {
         denyWrite: ["~/private"],
         allowedDomains: [],
         gpu: false,
+        kfd: false,
       },
       ownedScratch: [scratch],
     });
@@ -198,17 +200,42 @@ describe("quarantineCreated", () => {
   });
 });
 
-describe("gpuRenderNodes", () => {
+describe("sandboxDevices", () => {
   it("lists only render nodes, in order, and none for a missing directory", async () => {
     const directory = testDirectory();
+    await mkdir(join(directory, "dri"));
     for (const name of ["renderD129", "card1", "renderD128", "by-path"]) {
-      await writeFile(join(directory, name), "");
+      await writeFile(join(directory, "dri", name), "");
     }
-    expect(await gpuRenderNodes(directory)).toEqual([
-      join(directory, "renderD128"),
-      join(directory, "renderD129"),
+    await writeFile(join(directory, "kfd"), "");
+    const gpu = { gpu: true, kfd: false };
+    expect(await sandboxDevices({ configuration: gpu, directory })).toEqual([
+      join(directory, "dri", "renderD128"),
+      join(directory, "dri", "renderD129"),
     ]);
-    expect(await gpuRenderNodes(join(directory, "missing"))).toEqual([]);
+    expect(
+      await sandboxDevices({ configuration: gpu, directory: join(directory, "missing") }),
+    ).toEqual([]);
+  });
+
+  it("adds the AMD compute device only with kfd, and only when the host has it", async () => {
+    const directory = testDirectory();
+    await mkdir(join(directory, "dri"));
+    await writeFile(join(directory, "dri", "renderD128"), "");
+    const kfd = { gpu: false, kfd: true };
+    const both = { gpu: true, kfd: true };
+    expect(await sandboxDevices({ configuration: kfd, directory })).toEqual([]);
+    await writeFile(join(directory, "kfd"), "");
+    expect(await sandboxDevices({ configuration: kfd, directory })).toEqual([
+      join(directory, "kfd"),
+    ]);
+    expect(await sandboxDevices({ configuration: both, directory })).toEqual([
+      join(directory, "dri", "renderD128"),
+      join(directory, "kfd"),
+    ]);
+    expect(await sandboxDevices({ configuration: { gpu: false, kfd: false }, directory })).toEqual(
+      [],
+    );
   });
 });
 
