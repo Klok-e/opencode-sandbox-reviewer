@@ -44,7 +44,8 @@ export type PluginConfiguration = {
   };
   /**
    * Directories whose projects' `.opencode/sandbox-reviewer.jsonc` is loaded,
-   * each covering the folders under it; `~` is the home directory.
+   * each covering the folders under it and the linked git worktrees of
+   * repositories there; `~` is the home directory.
    */
   trustedProjects: string[];
   /** Names of tools outside OpenCode's built-ins whose calls skip the review; `*` matches any run. */

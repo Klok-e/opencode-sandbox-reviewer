@@ -10,6 +10,7 @@ import {
   sandboxSettings,
   sandboxSettingsSchema,
 } from "./config.js";
+import { worktreeCommonDirectory } from "./git-worktree.js";
 import { expandPath, within } from "./sandbox.js";
 
 /** The project's own sandbox and reviewer settings, relative to the project directory. */
@@ -33,7 +34,8 @@ const empty = sandboxSettings(undefined);
 
 /**
  * The project's `.opencode/sandbox-reviewer.jsonc`, read only when the project
- * is in or under one of `trustedProjects`. An untrusted, unreadable or invalid
+ * is in or under one of `trustedProjects`, or is the root of a linked git
+ * worktree whose shared git directory is. An untrusted, unreadable or invalid
  * file adds nothing and says why in `warning`. Never throws.
  */
 export async function loadProjectConfiguration(input: {
@@ -61,8 +63,9 @@ export async function loadProjectConfiguration(input: {
       realOrSelf(expandPath({ path: root, home: input.home, directory: input.directory })),
     ),
   );
-  const trusted = roots.some((root) => within({ path: project, root }));
-  if (!trusted) {
+  const common = await worktreeCommonDirectory(project);
+  const candidates = common === undefined ? [project] : [project, common];
+  if (!candidates.some((path) => roots.some((root) => within({ path, root })))) {
     return {
       sandbox: empty,
       warning: `${file} was ignored because ${input.directory} is not in the plugin's trustedProjects option.`,

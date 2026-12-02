@@ -83,6 +83,26 @@ describe("loadProjectConfiguration", () => {
     expect(result.warning).toMatch(/was ignored because .* is not in the plugin's trustedProjects/);
   });
 
+  it("trusts a git worktree with its repository, and reads the worktree's own file", async () => {
+    const directory = project('{ "sandbox": { "allowWrite": ["out"] } }');
+    const main = project('{ "sandbox": { "allowWrite": ["main-out"] } }');
+    const gitDirectory = join(main, ".git", "worktrees", "linked");
+    mkdirSync(gitDirectory, { recursive: true });
+    writeFileSync(join(directory, ".git"), `gitdir: ${gitDirectory}\n`);
+    writeFileSync(join(gitDirectory, "commondir"), "../..\n");
+    writeFileSync(join(gitDirectory, "gitdir"), `${join(directory, ".git")}\n`);
+    const load = (trustedProjects: string[]) =>
+      loadProjectConfiguration({ directory, home, limits: defaultLimits, trustedProjects });
+    const trusted = await load([main]);
+    expect(trusted.sandbox.allowWrite).toEqual([join(directory, "out")]);
+    expect(trusted.warning).toBeUndefined();
+    const untrusted = await load([`${main}-sibling`]);
+    expect(untrusted.sandbox.allowWrite).toEqual([]);
+    expect(untrusted.warning).toMatch(/not in the plugin's trustedProjects/);
+    writeFileSync(join(gitDirectory, "gitdir"), `${join(main, "other", ".git")}\n`);
+    expect((await load([main])).warning).toMatch(/not in the plugin's trustedProjects/);
+  });
+
   it("does not trust a repository reached through a link inside a trusted folder", async () => {
     const directory = project('{ "sandbox": { "allowWrite": ["/"] } }');
     const trustedRoot = testProjectDirectory();

@@ -136,9 +136,16 @@ so repeat any of them you want to keep:
 ```
 
 - The file is read only for a project in or under a directory in the global option
-  `trustedProjects` (`["~/work", "/srv/repo"]`). A worktree elsewhere needs its own entry. As with
-  Codex's trusted projects, a repository you trust this way decides how far its sandbox widens and
-  what its reviewer allows.
+  `trustedProjects` (`["~/work", "/srv/repo"]`), or for a linked git worktree of a repository there.
+  As with Codex's trusted projects, a repository you trust this way decides how far its sandbox
+  widens and what its reviewer allows.
+- A git worktree elsewhere, such as those OpenCode creates, is trusted when the git directory it
+  shares with its repository is in or under a trusted directory and lists that worktree in turn. Only
+  a session at the worktree's root counts. A worktree moved without `git worktree move` is untrusted
+  until `git worktree repair`, and a copy or clone needs its own entry.
+- A worktree uses its own settings file. Trusting a repository therefore lets its sandboxed commands
+  choose settings for later sessions: they can create a worktree, or register a directory they can
+  write as one, with a settings file they wrote.
 - It may hold only these three lists, `sandbox.gpu`, and `reviewer.instructions`; paths expand as the
   global ones do, relative to the project. The lists are added to the global lists, so a project
   cannot drop your global `denyWrite`. `sandbox.gpu` turns the GPU on for the project's commands; a

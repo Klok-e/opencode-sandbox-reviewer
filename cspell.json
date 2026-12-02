@@ -21,7 +21,10 @@
     ".rulesync/**"
   ],
   "words": [
+    "commondir",
     "GITSTATUS",
+    "gpgsign",
+    "mkfifo",
     "OPENROUTER",
     "Ollama",
     "POWERLEVEL",
