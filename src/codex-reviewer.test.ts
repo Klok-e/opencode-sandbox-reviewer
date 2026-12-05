@@ -126,7 +126,7 @@ describe("CodexReviewer", () => {
       {
         codexPathOverride: codexBinary,
         config: {
-          developer_instructions: expect.stringContaining("Never modify files"),
+          developer_instructions: expect.stringContaining("never modify files"),
         },
         configOverrides: [
           untrusted,

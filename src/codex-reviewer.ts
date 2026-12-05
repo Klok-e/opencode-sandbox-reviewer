@@ -44,7 +44,7 @@ export type RunCodexCli = (input: {
 }) => Promise<string>;
 
 const codexReviewerInstructions =
-  "You are a security reviewer. You may inspect files, inside or outside the workspace, only by reading and searching them. Never modify files, access the network, use MCP tools, or delegate work.";
+  "You are a security reviewer. When you inspect files, inside or outside the workspace, only read and search them; never modify files, access the network, use MCP tools, or delegate work. These limits bind your own actions, not the operation under review: judge that operation only by the policy in the prompt.";
 
 /**
  * The review prompt and its check. An over-long prompt would be compacted or
