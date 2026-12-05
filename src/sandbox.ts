@@ -358,11 +358,18 @@ export function shellQuote(value: string): string {
  * The script OpenCode starts in place of the shell. OpenCode runs it as
  * `<script> -c <command>`, so it checks it was given the command it was made
  * for, then runs the sandboxed command line built for that command.
+ *
+ * The command line runs as a child of the script, never through `exec`:
+ * bwrap's `--die-with-parent` fires when the parent *thread* exits, and
+ * OpenCode's pty daemon can spawn the script from a short-lived thread, which
+ * would kill a sandbox that is still running. The script lives exactly as
+ * long as the sandbox, and exits with its status (128 + n when signal n
+ * killed it).
  */
 export function wrapperScript(input: {
   command: string;
   argv: readonly string[];
-  /** Where the script writes its process ID, which the sandboxed command keeps through `exec`. */
+  /** Where the script writes its process ID, alive until the sandboxed command exits. */
   pidFile: string;
 }): string {
   return [
@@ -373,7 +380,8 @@ export function wrapperScript(input: {
     "  exit 126",
     "fi",
     `echo "$$" > ${shellQuote(input.pidFile)}`,
-    `exec ${input.argv.map(shellQuote).join(" ")}`,
+    input.argv.map(shellQuote).join(" "),
+    'exit "$?"',
     "",
   ].join("\n");
 }

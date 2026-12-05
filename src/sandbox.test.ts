@@ -338,17 +338,33 @@ describe("wrapperScript", () => {
     expect(await readFile(pidFile, "utf8")).toMatch(/^[1-9]\d*\n$/);
   });
 
-  it("records the same PID the exec'd program sees", async () => {
+  it("runs the command line as its own child, recording its own PID", async () => {
     const directory = testDirectory();
     const path = join(directory, "wrapper");
     const pidFile = join(directory, "pid");
-    const command = "print the PID";
+    const command = "print the PIDs";
     await writeFile(
       path,
-      wrapperScript({ command, argv: ["/bin/sh", "-c", 'echo "$$"'], pidFile }),
+      wrapperScript({ command, argv: ["/bin/sh", "-c", 'echo "$PPID"; echo "$$"'], pidFile }),
     );
     const { stdout } = await exec("/bin/sh", [path, "-c", command], { cwd: directory });
-    expect(await readFile(pidFile, "utf8")).toBe(stdout);
+    const [parent, own] = stdout.split("\n");
+    expect(await readFile(pidFile, "utf8")).toBe(`${parent}\n`);
+    expect(own).not.toBe(parent);
+  });
+
+  it.each([
+    ["an exit status", "exit 7", 7],
+    ["a death by signal as 128 + n", 'kill -TERM "$$"', 143],
+  ])("passes on %s", async (_, script, code) => {
+    const directory = testDirectory();
+    const path = join(directory, "wrapper");
+    const pidFile = join(directory, "pid");
+    const command = "fail";
+    await writeFile(path, wrapperScript({ command, argv: ["/bin/sh", "-c", script], pidFile }));
+    await expect(exec("/bin/sh", [path, "-c", command], { cwd: directory })).rejects.toMatchObject({
+      code,
+    });
   });
 
   it.each([
