@@ -17,7 +17,7 @@ import { loadProjectConfiguration, type ProjectConfiguration } from "./project-c
 import { createReviewCounter } from "./review-counter.js";
 import { type ReviewRequest, sanitizeReason } from "./reviewer.js";
 import { type ReviewCounts, ReviewCountsRpc } from "./rpc.js";
-import type { SandboxDriver } from "./sandbox.js";
+import { expandPath, type SandboxDriver } from "./sandbox.js";
 import { senderMessagesOf, unavailableSenderMessages } from "./sender-messages.js";
 import {
   createIntentTracker,
@@ -88,6 +88,8 @@ const unsandboxedDescription =
 function sandboxDescription(input: {
   directory: string;
   allowedDomains: string[];
+  /** Writable paths beyond the defaults, expanded: the user's and then the project's. */
+  allowWrite: string[];
   gpu: boolean;
   kfd: boolean;
   project: ProjectConfiguration;
@@ -97,12 +99,12 @@ function sandboxDescription(input: {
     domains.length === 0
       ? "Network access is blocked."
       : `Network access is limited to ${domains.join(", ")}.`;
-  const { allowWrite } = input.project.sandbox;
+  const allowWrite = [...new Set(input.allowWrite)];
   return [
     `Commands run in a sandbox. They can read everything, but write only inside the workspace (${input.directory}), the directory in TMPDIR, a Claude Code scratchpad under /tmp/claude-<uid>, and the package caches (~/.cargo, ~/.rustup, ~/.cache, ~/.npm, pnpm and uv).`,
     ...(allowWrite.length === 0
       ? []
-      : [`This project's sandbox settings also make writable: ${allowWrite.join(", ")}.`]),
+      : [`Your sandbox settings also make writable: ${allowWrite.join(", ")}.`]),
     "Some files stay read-only even there: opencode.json(c), .opencode/, AGENTS.md, .envrc and .git/hooks and .git/config, and a command that creates one of them fails.",
     "Everything else is read-only, including the rest of the home directory and the runtime directory in XDG_RUNTIME_DIR (/run/user/<uid>), where tools such as pnpm, gpg or docker keep locks and sockets; connecting to Unix sockets of other programs is blocked too.",
     hosts,
@@ -254,9 +256,10 @@ export function createPlugin(
       const { sandbox } = dependencies;
       // Refusing to load leaves the user's own permission rules in charge.
       await sandbox.start({ configuration: configuration.sandbox });
+      const home = dependencies.home ?? homedir();
       const project = await loadProjectConfiguration({
         directory,
-        home: dependencies.home ?? homedir(),
+        home,
         trustedProjects: configuration.trustedProjects,
         checkDomains: (domains) => sandbox.checkDomains(domains),
         limits: configuration.reviewer,
@@ -376,6 +379,12 @@ export function createPlugin(
           tool.description = `${tool.description} ${sandboxDescription({
             directory,
             allowedDomains: configuration.sandbox.allowedDomains,
+            allowWrite: [
+              ...configuration.sandbox.allowWrite.map((path) =>
+                expandPath({ path, home, directory }),
+              ),
+              ...project.sandbox.allowWrite,
+            ],
             gpu: sandboxConfiguration.gpu,
             kfd: sandboxConfiguration.kfd,
             project,

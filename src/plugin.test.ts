@@ -175,6 +175,17 @@ describe("sandbox reviewer plugin", () => {
     expect(host.tool.description).toContain("retry once with unsandboxed: true");
   });
 
+  it("names the user's own writable paths in the shell description", async () => {
+    const root = testProjectDirectory();
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    const home = join(root, "home");
+    const host = fixture({ home, options: { sandbox: { allowWrite: ["~/notes", "/data"] } } });
+    await host.setup();
+    expect(host.tool.description).toContain(
+      `Your sandbox settings also make writable: ${join(home, "notes")}, /data.`,
+    );
+  });
+
   it.each([
     { fields: { background: { annotate: vi.fn() } } },
     { fields: {}, mapFields: vi.fn() },
@@ -235,7 +246,9 @@ describe("sandbox reviewer plugin", () => {
     await host.setup();
     expect(host.sandbox.start).toHaveBeenCalledExactlyOnceWith({ configuration: global });
     expect(host.sandbox.checkDomains).toHaveBeenCalledExactlyOnceWith(["crates.io"]);
-    expect(host.tool.description).toContain(`also make writable: ${join(directory, "out")}.`);
+    expect(host.tool.description).toContain(
+      `Your sandbox settings also make writable: /g, ${join(directory, "out")}.`,
+    );
     expect(host.tool.description).toContain("Network access is limited to example.org, crates.io.");
     expect(host.tool.description).toContain(
       "The GPU render nodes (/dev/dri/renderD*) are available",

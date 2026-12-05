@@ -77,7 +77,8 @@ more reviews for less time lost on misdiagnosed failures.
 
 - `allowWrite` and `denyWrite` take absolute paths, `~/…`, or paths relative to the workspace. A
   writable path is bound only when it exists when the command starts. Protected paths count only
-  inside a writable path.
+  inside a writable path. OpenCode `edit` allow rules do not widen the sandbox: list the paths
+  shell commands may write here.
 - `allowedDomains` uses the sandbox runtime's grammar (`*.example.com`, an optional `:port`). It
   is read once per OpenCode process: a project with another list changes it for every project.
 - `gpu: true` binds the host's GPU render nodes (`/dev/dri/renderD*`) into the sandbox, so Vulkan
