@@ -341,6 +341,24 @@ describe("reviewPrompt", () => {
       }),
     ).toThrow(OversizeError);
   });
+
+  it("leaves out the oldest transcript entries until the prompt fits", () => {
+    const entries = [
+      { kind: "user" as const, text: "tidy up" },
+      { kind: "assistant" as const, text: `old ${"a".repeat(2_000)}` },
+      { kind: "assistant" as const, text: "new" },
+    ];
+    const full = reviewPrompt({ request, configuration: configuration() }).text;
+    const maxInputBytes = Buffer.byteLength(full, "utf8") + 1_000;
+    const { text } = reviewPrompt({
+      request: { ...request, transcript: { entries, incomplete: false } },
+      configuration: configuration({ maxInputBytes }),
+    });
+    expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(maxInputBytes);
+    expect(text).toContain(
+      '"transcript":{"entries":[{"kind":"user","text":"tidy up"},{"kind":"omitted"},{"kind":"assistant","text":"new"}],"incomplete":true}',
+    );
+  });
 });
 
 describe("parseMcpServerList", () => {

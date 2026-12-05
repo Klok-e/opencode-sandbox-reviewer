@@ -1,93 +1,303 @@
-import { isRecord, textFromParts, withTimeout } from "./shared.js";
+import { isRecord, withTimeout } from "./shared.js";
 
 export const HISTORY_TIMEOUT_MS = 1_000;
-export const MAX_CONVERSATION_TURNS = 8;
-const MAX_CONVERSATION_CHARACTERS = 12_000;
 
-export type ConversationTurn = {
-  role: "user" | "assistant";
-  text: string;
-  /**
-   * `question-answer`: a user answer extracted from a completed question tool
-   * result. `replied-to`: the assistant text the next user turn replies to.
-   */
-  source?: "question-answer" | "replied-to";
-};
-export type ConversationContext = {
-  turns: ConversationTurn[];
-  /** Evidence of omission, not a guarantee of completeness when false. */
+/** Codex Guardian's synchronous transcript limits, with a token counted as four characters. */
+export const TRANSCRIPT_LIMITS = {
+  /** User turns and assistant text together, by the length of their JSON; user turns are kept first. */
+  messageChars: 80_000,
+  /** One user, delegated-task or assistant text. */
+  messageEntryChars: 20_000,
+  /** Tool calls and tool results together, by the length of their JSON. */
+  toolChars: 40_000,
+  /** One tool result, or one string of a tool call's input. */
+  toolStringChars: 4_000,
+  /** Entries other than user turns. */
+  nonUserEntries: 40,
+  /** The newest tool entries, considered before any other entry but user turns. */
+  recentToolEntries: 5,
+} as const;
+
+/**
+ * One entry of a session's history. `question-answer`: a user answer from a
+ * completed question tool call. `delegated-task`: a prompt of a subagent
+ * session, written by the parent agent. `omitted`: where entries were left out.
+ */
+export type TranscriptEntry =
+  | { kind: "user"; text: string; source?: "question-answer" }
+  | { kind: "delegated-task"; text: string }
+  | { kind: "assistant"; text: string }
+  | { kind: "tool-call"; tool: string; status: string; input: unknown }
+  | { kind: "tool-result"; tool: string; status: string; output: string }
+  | { kind: "omitted" };
+
+export type Transcript = {
+  /** Oldest first. */
+  entries: TranscriptEntry[];
+  /** Evidence of omission or cut text, not a guarantee of completeness when false. */
   incomplete: boolean;
 };
 
 /** A prompt captured by the prompt hook, which may not have reached the history yet. */
 export type LivePrompt = { id: string; text: string };
 
-/**
- * Keep whole recent turns: a text preview could hide a revocation. A
- * `replied-to` turn is kept with the user turn after it and counts toward
- * neither limit, so it never displaces a user turn.
- */
-export function boundedConversation(turns: ConversationTurn[]): ConversationContext {
-  const kept = new Set<ConversationTurn>();
-  let characters = 0;
-  for (const turn of turns.toReversed()) {
-    if (turn.source === "replied-to") continue;
-    if (
-      kept.size === MAX_CONVERSATION_TURNS ||
-      characters + turn.text.length > MAX_CONVERSATION_CHARACTERS
-    )
-      break;
-    kept.add(turn);
-    characters += turn.text.length;
-  }
-  const selected = turns.filter(
-    (turn, index) =>
-      kept.has(turn) ||
-      (turn.source === "replied-to" && kept.has(turns[index + 1] as ConversationTurn)),
-  );
-  return { turns: selected, incomplete: selected.length !== turns.length };
+/** A tool call in a session's history: the message holding it and its call ID. */
+export type CallReference = { messageID: string; id: string };
+
+function isTool(entry: TranscriptEntry): boolean {
+  return entry.kind === "tool-call" || entry.kind === "tool-result";
 }
 
 /**
- * The session history as turns. Each user turn is preceded by the assistant
- * text it replies to, even when other assistant text is left out. A live
- * prompt missing from the history is placed by its message ID, which orders
- * messages by creation, so it pairs with exactly what preceded it.
+ * The entries `kept` selects, with one `omitted` entry wherever others were
+ * left out, so two entries that were not adjacent never read as adjacent: a
+ * user turn could otherwise read as the reply to older assistant text.
+ * Existing `omitted` entries merge into the gaps.
  */
-export function conversationFromMessages(input: {
+export function withOmissions(input: {
+  entries: TranscriptEntry[];
+  kept: (entry: TranscriptEntry, index: number) => boolean;
+}): TranscriptEntry[] {
+  const result: TranscriptEntry[] = [];
+  let gap = false;
+  input.entries.forEach((entry, index) => {
+    if (entry.kind === "omitted" || !input.kept(entry, index)) {
+      gap = true;
+      return;
+    }
+    if (gap) result.push({ kind: "omitted" });
+    gap = false;
+    result.push(entry);
+  });
+  if (gap) result.push({ kind: "omitted" });
+  return result;
+}
+
+/**
+ * The entries the budgets keep: every user turn, newest first, within the
+ * message budget; then the newest tool entries; then the other entries newest
+ * first, each kept when it fits its budget. Sizes are of `entries` as given.
+ */
+function selectedEntries(entries: TranscriptEntry[]): Set<number> {
+  const sizes = entries.map((entry) => JSON.stringify(entry).length);
+  const kept = new Set<number>();
+  let messageChars = 0;
+  let toolChars = 0;
+  let nonUserEntries = 0;
+  const newestFirst = entries
+    .map((_, index) => index)
+    .filter((index) => (entries[index] as TranscriptEntry).kind !== "omitted")
+    .toReversed();
+  for (const index of newestFirst) {
+    if ((entries[index] as TranscriptEntry).kind !== "user") continue;
+    const size = sizes[index] as number;
+    if (messageChars + size > TRANSCRIPT_LIMITS.messageChars) break;
+    kept.add(index);
+    messageChars += size;
+  }
+  const consider = (index: number) => {
+    if (kept.has(index) || nonUserEntries === TRANSCRIPT_LIMITS.nonUserEntries) return;
+    const size = sizes[index] as number;
+    if (isTool(entries[index] as TranscriptEntry)) {
+      if (toolChars + size > TRANSCRIPT_LIMITS.toolChars) return;
+      toolChars += size;
+    } else {
+      if (messageChars + size > TRANSCRIPT_LIMITS.messageChars) return;
+      messageChars += size;
+    }
+    kept.add(index);
+    nonUserEntries += 1;
+  };
+  newestFirst
+    .filter((index) => isTool(entries[index] as TranscriptEntry))
+    .slice(0, TRANSCRIPT_LIMITS.recentToolEntries)
+    .forEach(consider);
+  newestFirst.forEach(consider);
+  return kept;
+}
+
+function realEntries(entries: TranscriptEntry[]): number {
+  return entries.filter((entry) => entry.kind !== "omitted").length;
+}
+
+/**
+ * Long text cut to fit its entry, then the entries the budgets keep, in
+ * order. Applying it again changes nothing.
+ */
+export function boundedTranscript(transcript: Transcript): Transcript {
+  const cut = { value: false };
+  const entries = transcript.entries.map((entry) => shortEntry({ entry, cut }));
+  const kept = selectedEntries(entries);
+  return {
+    entries: withOmissions({ entries, kept: (_, index) => kept.has(index) }),
+    incomplete: transcript.incomplete || cut.value || kept.size !== realEntries(entries),
+  };
+}
+
+/**
+ * Room left around each cut of the history, so a credential that crosses
+ * where `boundedTranscript` later cuts is still whole when it is redacted.
+ */
+const REDACTION_MARGIN_CHARS = 4_000;
+
+/**
+ * A session's history as a transcript: the entries `boundedTranscript` keeps,
+ * with their text cut only to {@link REDACTION_MARGIN_CHARS} beyond its
+ * limits, since redaction runs between the two. A live prompt missing from
+ * the history is placed by its message ID, which orders messages by creation.
+ */
+export function transcriptFromMessages(input: {
   messages: unknown;
   sessionID: string;
-  includeAssistant: boolean;
+  /** A subagent's history, whose prompts the parent agent wrote. */
+  delegated?: boolean;
   live?: LivePrompt;
-}): ConversationContext {
-  const messages = historyMessages(input.messages);
+  /** The call under review, which the request itself describes. */
+  reviewedCall?: CallReference;
+}): Transcript {
+  const entries: TranscriptEntry[] = [];
   let incomplete = false;
-  const turns: ConversationTurn[] = [];
-  const replies = createReplyTracker();
-  for (const message of withLivePrompt({ messages, live: input.live })) {
+  for (const message of withLivePrompt({
+    messages: historyMessages(input.messages),
+    live: input.live,
+  })) {
     if (!isRecord(message)) continue;
     if (message.sessionID !== undefined && message.sessionID !== input.sessionID) continue;
-    const parts = message.content;
-    if (hasCompaction({ message, parts })) {
+    // Checked before exclusion: a compaction summary is an excluded message.
+    if (hasCompaction({ message, parts: message.content })) {
       incomplete = true;
-      replies.forget();
       continue;
     }
-    const turn = humanTurn({ message, parts, includeAssistant: input.includeAssistant });
-    if (turn?.role === "user") replies.answer(turns);
-    if (turn) turns.push(turn);
-    replies.said({
-      text: assistantText({ message, parts }),
-      askedQuestion: hasQuestionCall(parts),
-      included: turn,
+    if (excludedMessage(message)) continue;
+    if (message.type === "user") {
+      const text = typeof message.text === "string" ? message.text : "";
+      entries.push(input.delegated ? { kind: "delegated-task", text } : { kind: "user", text });
+      continue;
+    }
+    if (message.type !== "assistant") continue;
+    const omitted = assistantEntries({
+      message,
+      entries,
+      ...(input.reviewedCall === undefined ? {} : { reviewedCall: input.reviewedCall }),
     });
-    const answerContext = questionTurns({ message, parts });
-    turns.push(...answerContext.turns);
-    incomplete ||= answerContext.incomplete;
+    incomplete ||= omitted;
   }
-  const conversation = boundedConversation(turns);
-  conversation.incomplete ||= incomplete;
-  return conversation;
+  const cut = { value: false };
+  const loose = entries.map((entry) =>
+    shortEntry({ entry, cut, extra: 2 * REDACTION_MARGIN_CHARS }),
+  );
+  const kept = selectedEntries(loose.map((entry) => shortEntry({ entry, cut: { value: false } })));
+  return {
+    entries: withOmissions({ entries: loose, kept: (_, index) => kept.has(index) }),
+    incomplete: incomplete || cut.value || kept.size !== loose.length,
+  };
+}
+
+/**
+ * Appends an assistant message's text and tool calls in order, consecutive
+ * text parts as one entry. Returns whether a question answer was left out.
+ */
+function assistantEntries(input: {
+  message: Record<string, unknown>;
+  entries: TranscriptEntry[];
+  reviewedCall?: CallReference;
+}): boolean {
+  const { message, entries, reviewedCall } = input;
+  if (!Array.isArray(message.content)) return false;
+  let incomplete = false;
+  const said: string[] = [];
+  const flush = () => {
+    const text = said.join("\n");
+    said.length = 0;
+    if (text.trim()) entries.push({ kind: "assistant", text });
+  };
+  for (const part of message.content) {
+    if (!isRecord(part)) continue;
+    if (part.type === "text") {
+      if (typeof part.text === "string" && !part.synthetic && !part.ignored) said.push(part.text);
+      continue;
+    }
+    if (part.type !== "tool") continue;
+    if (
+      reviewedCall !== undefined &&
+      message.id === reviewedCall.messageID &&
+      part.id === reviewedCall.id
+    ) {
+      continue;
+    }
+    flush();
+    const omitted = toolEntries({ part, entries });
+    incomplete ||= omitted;
+  }
+  flush();
+  return incomplete;
+}
+
+/**
+ * Appends a tool call and its result. An answered question call is replaced
+ * by the user's answers, which hold its questions; an unanswered one stays a
+ * call, so a later typed reply never reads as answering the text before it.
+ * Returns whether an answer was left out.
+ */
+function toolEntries(input: {
+  part: Record<string, unknown>;
+  entries: TranscriptEntry[];
+}): boolean {
+  const { part, entries } = input;
+  const state = part.state;
+  if (typeof part.name !== "string" || !isRecord(state) || typeof state.status !== "string") {
+    return false;
+  }
+  // A streaming call's input is still partial text.
+  if (!isRecord(state.input)) return false;
+  const answers =
+    part.name === "question" ? questionAnswers([part]) : { turns: [], incomplete: false };
+  if (answers.turns.length > 0) {
+    for (const text of answers.turns) {
+      entries.push({ kind: "user", text, source: "question-answer" });
+    }
+    return answers.incomplete;
+  }
+  entries.push({ kind: "tool-call", tool: part.name, status: state.status, input: state.input });
+  if (state.status === "completed" || state.status === "error") {
+    entries.push({
+      kind: "tool-result",
+      tool: part.name,
+      status: state.status,
+      output: toolOutput(state),
+    });
+  }
+  return answers.incomplete;
+}
+
+/** A finished call's text, files by name and its error message. */
+function toolOutput(state: Record<string, unknown>): string {
+  const lines: string[] = [];
+  if (isRecord(state.error) && typeof state.error.message === "string") {
+    lines.push(`Error: ${state.error.message}`);
+  }
+  if (Array.isArray(state.content)) {
+    for (const item of state.content) {
+      if (!isRecord(item)) continue;
+      if (item.type === "text" && typeof item.text === "string") lines.push(item.text);
+      if (item.type === "file") lines.push(fileLine(item));
+    }
+  }
+  return lines.join("\n");
+}
+
+/** A file by its name, or its URI unless that holds the data itself. */
+function fileLine(item: Record<string, unknown>): string {
+  const name =
+    typeof item.name === "string"
+      ? item.name
+      : typeof item.uri === "string" && !item.uri.startsWith("data:")
+        ? item.uri
+        : undefined;
+  return ["[file", name, typeof item.mime === "string" ? item.mime : undefined]
+    .filter((word) => word !== undefined)
+    .join(" ")
+    .concat("]");
 }
 
 /** The message list of a session history, bare or wrapped in `{data}`. */
@@ -110,63 +320,6 @@ function withLivePrompt(input: { messages: unknown[]; live: LivePrompt | undefin
     : [...messages.slice(0, later), prompt, ...messages.slice(later)];
 }
 
-/** The latest assistant text not yet replied to. */
-function createReplyTracker(): {
-  said(input: {
-    text: string | undefined;
-    askedQuestion: boolean;
-    included: ConversationTurn | undefined;
-  }): void;
-  /** Puts the replied-to turn before a user turn about to be added to `turns`. */
-  answer(turns: ConversationTurn[]): void;
-  forget(): void;
-} {
-  let unanswered: { text: string; included?: ConversationTurn } | undefined;
-  return {
-    said: ({ text, askedQuestion, included }) => {
-      // A message that asked a question is answered by its question-answer
-      // turns, whatever their outcome; a later typed reply is not paired with it.
-      if (askedQuestion) unanswered = undefined;
-      else if (text === undefined) return;
-      // With assistant text included the message is already a turn; it is
-      // marked rather than repeated.
-      else unanswered = included?.role === "assistant" ? { text, included } : { text };
-    },
-    answer: (turns) => {
-      if (unanswered?.included) unanswered.included.source = "replied-to";
-      else if (unanswered)
-        turns.push({ role: "assistant", text: unanswered.text, source: "replied-to" });
-      unanswered = undefined;
-    },
-    forget: () => {
-      unanswered = undefined;
-    },
-  };
-}
-
-function hasQuestionCall(parts: unknown): boolean {
-  return (
-    Array.isArray(parts) &&
-    parts.some((part) => isRecord(part) && part.type === "tool" && part.name === "question")
-  );
-}
-
-/** The non-empty text of an assistant message the user can reply to. */
-function assistantText(input: {
-  message: Record<string, unknown>;
-  parts: unknown;
-}): string | undefined {
-  if (
-    input.message.type !== "assistant" ||
-    excludedMessage(input.message) ||
-    !Array.isArray(input.parts)
-  ) {
-    return undefined;
-  }
-  const text = textFromParts({ parts: input.parts, skipSyntheticOrIgnored: true });
-  return text.trim() ? text : undefined;
-}
-
 function hasCompaction(input: { message: Record<string, unknown>; parts: unknown }): boolean {
   return Boolean(
     input.message.type === "compaction" ||
@@ -184,20 +337,124 @@ function excludedMessage(message: Record<string, unknown>): boolean {
   return excluded(message) || (isRecord(message.metadata) && excluded(message.metadata));
 }
 
-function humanTurn(input: {
-  message: Record<string, unknown>;
-  parts: unknown;
-  includeAssistant: boolean;
-}): ConversationTurn | undefined {
-  const { message } = input;
-  if (excludedMessage(message)) return undefined;
-  if (message.type === "user") {
-    return { role: "user", text: typeof message.text === "string" ? message.text : "" };
+/** The entry with its long text cut to the per-entry limits, plus `extra` characters. */
+function shortEntry(input: {
+  entry: TranscriptEntry;
+  cut: { value: boolean };
+  extra?: number;
+}): TranscriptEntry {
+  const { entry, cut } = input;
+  const extra = input.extra ?? 0;
+  switch (entry.kind) {
+    case "tool-call":
+      return {
+        ...entry,
+        input: shortStrings({
+          value: entry.input,
+          max: TRANSCRIPT_LIMITS.toolStringChars + extra,
+          cut,
+        }),
+      };
+    case "tool-result":
+      return {
+        ...entry,
+        output: shortText({
+          text: entry.output,
+          max: TRANSCRIPT_LIMITS.toolStringChars + extra,
+          cut,
+        }),
+      };
+    case "omitted":
+      return entry;
+    default:
+      return {
+        ...entry,
+        text: shortText({
+          text: entry.text,
+          max: TRANSCRIPT_LIMITS.messageEntryChars + extra,
+          cut,
+        }),
+      };
   }
-  if (message.type !== "assistant" || !input.includeAssistant) return undefined;
-  const text = assistantText({ message, parts: input.parts });
-  return text === undefined ? undefined : { role: "assistant", text };
 }
+
+function cutMarker(omitted: number): string {
+  return `…[${omitted.toLocaleString("en-US")} characters left out]…`;
+}
+
+const cutMarkerReserve = cutMarker(Number.MAX_SAFE_INTEGER).length;
+const cutMarkerPattern = /…\[([\d,]+) characters left out\]…/g;
+
+/**
+ * Text cut to at most `max` characters, keeping both ends, where a request
+ * and its revocation or an error tend to be. A cut private key block is left
+ * out whole, in case redaction is off.
+ */
+function shortText(input: { text: string; max: number; cut: { value: boolean } }): string {
+  const { text, max } = input;
+  if (text.length <= max) return text;
+  input.cut.value = true;
+  if (text.includes("PRIVATE KEY-----")) {
+    return `[${text.length.toLocaleString("en-US")} characters holding a private key left out]`;
+  }
+  const keep = max - cutMarkerReserve;
+  const head = Math.ceil(keep / 2);
+  const tail = text.length - (keep - head);
+  const removed = text.slice(head, tail);
+  // A marker of an earlier cut stands for the text that cut left out too.
+  let omitted = removed.length;
+  for (const match of removed.matchAll(cutMarkerPattern)) {
+    omitted += Number((match[1] as string).replaceAll(",", "")) - match[0].length;
+  }
+  return `${text.slice(0, head)}${cutMarker(omitted)}${text.slice(tail)}`;
+}
+
+/** A copy with every string longer than `max` cut, so one large file write cannot crowd out the other calls. */
+function shortStrings(input: { value: unknown; max: number; cut: { value: boolean } }): unknown {
+  const { value, max, cut } = input;
+  if (typeof value === "string") return shortText({ text: value, max, cut });
+  if (Array.isArray(value)) return value.map((item) => shortStrings({ value: item, max, cut }));
+  if (!isRecord(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([key, item]) => [key, shortStrings({ value: item, max, cut })]),
+  );
+}
+
+/** No cache: re-read the host before every review. */
+export async function readTranscript(input: {
+  /** The history as a transcript, with the live prompt placed in it. */
+  load(live: LivePrompt | undefined): Promise<Transcript>;
+  latest(): LivePrompt | undefined;
+  /** A subagent's history, whose prompts the parent agent wrote. */
+  delegated?: boolean;
+}): Promise<{ userIntent?: string; transcript: Transcript }> {
+  const latest = input.latest();
+  let transcript: Transcript;
+  try {
+    transcript = await withTimeout({
+      promise: input.load(latest),
+      ms: HISTORY_TIMEOUT_MS,
+      message: "Session history timed out.",
+    });
+  } catch {
+    const kind = input.delegated ? "delegated-task" : "user";
+    transcript = {
+      entries: latest === undefined ? [] : [{ kind, text: latest.text }],
+      incomplete: true,
+    };
+  }
+  if (input.delegated) return { transcript };
+  // userIntent is always the latest ordinary human prompt, never a question
+  // created by the model or the model-authored labels the user selected.
+  const userIntent =
+    latest?.text ??
+    transcript.entries.findLast(
+      (entry): entry is Extract<TranscriptEntry, { kind: "user" }> =>
+        entry.kind === "user" && entry.source === undefined,
+    )?.text;
+  return { userIntent, transcript };
+}
+
 /**
  * OpenCode's question tool stores answers in state.metadata.answers.
  * Confirmed against the official question tool, question schema and client
@@ -208,23 +465,6 @@ const MAX_QUESTION_TEXT_CHARS = 500;
 const MAX_ANSWER_TEXT_CHARS = 1_000;
 const MAX_QUESTIONS = 8;
 const MAX_SELECTED_ANSWERS = 12;
-
-function questionTurns(input: {
-  message: Record<string, unknown>;
-  parts: unknown;
-}): ConversationContext {
-  if (input.message.type !== "assistant" || excludedMessage(input.message))
-    return { turns: [], incomplete: false };
-  const answers = questionAnswers(input.parts);
-  return {
-    turns: answers.turns.map((text) => ({
-      role: "user" as const,
-      text,
-      source: "question-answer" as const,
-    })),
-    incomplete: answers.incomplete,
-  };
-}
 
 type SelectedOption = { label: string; description?: string };
 
@@ -373,146 +613,4 @@ function questionAnswers(parts: unknown): { turns: string[]; incomplete: boolean
     turns.push(text);
   }
   return { turns, incomplete };
-}
-
-/** No cache: re-read the host before every review. */
-export async function readConversation(input: {
-  /** The history as turns, with the live prompt placed in it. */
-  load(live: LivePrompt | undefined): Promise<ConversationContext>;
-  latest(): LivePrompt | undefined;
-}): Promise<{ userIntent?: string; conversation: ConversationContext }> {
-  const latest = input.latest();
-  let conversation: ConversationContext;
-  try {
-    conversation = await withTimeout({
-      promise: input.load(latest),
-      ms: HISTORY_TIMEOUT_MS,
-      message: "Session history timed out.",
-    });
-  } catch {
-    conversation = {
-      turns: latest === undefined ? [] : [{ role: "user", text: latest.text }],
-      incomplete: true,
-    };
-  }
-  // userIntent is always the latest ordinary human prompt, never a question
-  // created by the model or the model-authored labels the user selected.
-  const userIntent =
-    latest?.text ??
-    conversation.turns.findLast((turn) => turn.role === "user" && turn.source !== "question-answer")
-      ?.text;
-  return { userIntent, conversation };
-}
-
-type ToolCall = { tool: string; status: string; input: unknown };
-export type ToolCallContext = {
-  calls: ToolCall[];
-  /** Older calls or long input values were left out; not a guarantee of completeness when false. */
-  incomplete: boolean;
-};
-
-const MAX_TOOL_CALLS = 20;
-const MAX_TOOL_CALL_CHARACTERS = 12_000;
-const MAX_TOOL_INPUT_STRING_CHARS = 1_000;
-
-/**
- * Tools that only look things up and change nothing, left out as Claude
- * Code's auto mode leaves them out: they say little about what the agent did.
- * Question answers are conversation turns of their own.
- */
-const lookupTools = new Set([
-  "read",
-  "glob",
-  "grep",
-  "list",
-  "lsp",
-  "question",
-  "todowrite",
-  "skill",
-]);
-
-/**
- * The session's own tool calls since its latest user message (a live prompt
- * included), inputs only: a tool's output is where injected text would come
- * from, so the reviewer never sees it. The newest calls are kept within the
- * count and character budgets, and listed oldest first.
- */
-export function toolCallsFromMessages(input: {
-  messages: unknown;
-  sessionID: string;
-  live?: LivePrompt;
-}): ToolCallContext {
-  const messages = withLivePrompt({ messages: historyMessages(input.messages), live: input.live });
-  let calls: ToolCall[] = [];
-  let incomplete = false;
-  for (const message of messages) {
-    if (!isRecord(message)) continue;
-    if (message.sessionID !== undefined && message.sessionID !== input.sessionID) continue;
-    // Checked before exclusion: a compaction summary is an excluded message.
-    if (hasCompaction({ message, parts: message.content })) {
-      incomplete = true;
-      continue;
-    }
-    if (excludedMessage(message)) continue;
-    if (message.type === "user") {
-      calls = [];
-      incomplete = false;
-      continue;
-    }
-    if (message.type !== "assistant" || !Array.isArray(message.content)) continue;
-    for (const part of message.content) {
-      const call = toolCall(part);
-      if (call === undefined) continue;
-      incomplete ||= call.shortened;
-      calls.push(call.call);
-    }
-  }
-  const kept: ToolCall[] = [];
-  let characters = 0;
-  for (const call of calls.toReversed()) {
-    const size = JSON.stringify(call).length;
-    if (kept.length === MAX_TOOL_CALLS || characters + size > MAX_TOOL_CALL_CHARACTERS) break;
-    kept.unshift(call);
-    characters += size;
-  }
-  return { calls: kept, incomplete: incomplete || kept.length !== calls.length };
-}
-
-function toolCall(part: unknown): { call: ToolCall; shortened: boolean } | undefined {
-  if (!isRecord(part) || part.type !== "tool" || typeof part.name !== "string") return undefined;
-  if (lookupTools.has(part.name)) return undefined;
-  const state = part.state;
-  // A streaming call's input is still partial text.
-  if (!isRecord(state) || typeof state.status !== "string" || !isRecord(state.input)) {
-    return undefined;
-  }
-  const shortened = { value: false };
-  return {
-    call: {
-      tool: part.name,
-      status: state.status,
-      input: shortStrings({ value: state.input, shortened }),
-    },
-    shortened: shortened.value,
-  };
-}
-
-/** A copy with every long string cut, so one large file write cannot crowd out the other calls. */
-function shortStrings(input: { value: unknown; shortened: { value: boolean } }): unknown {
-  const { value, shortened } = input;
-  if (typeof value === "string") {
-    if (value.length <= MAX_TOOL_INPUT_STRING_CHARS) return value;
-    shortened.value = true;
-    // Cut, a key block would lose the end marker redaction recognizes it by.
-    if (value.includes("PRIVATE KEY-----")) {
-      return `[${value.length.toLocaleString("en-US")} characters holding a private key left out]`;
-    }
-    const rest = value.length - MAX_TOOL_INPUT_STRING_CHARS;
-    return `${value.slice(0, MAX_TOOL_INPUT_STRING_CHARS)}…[${rest.toLocaleString("en-US")} more characters]`;
-  }
-  if (Array.isArray(value)) return value.map((item) => shortStrings({ value: item, shortened }));
-  if (!isRecord(value)) return value;
-  return Object.fromEntries(
-    Object.entries(value).map(([key, item]) => [key, shortStrings({ value: item, shortened })]),
-  );
 }

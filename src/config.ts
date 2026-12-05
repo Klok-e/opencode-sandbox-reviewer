@@ -9,7 +9,6 @@ export type PluginConfiguration = {
    */
   nonexistentPath: "review" | "deny";
   auditLog: { enabled: boolean; includeCommand: boolean; path?: string };
-  conversation: { includeAssistant: boolean };
   reviewer: {
     /** A Codex model name; Codex's own default when unset. */
     model?: string;
@@ -58,7 +57,7 @@ export type PluginConfiguration = {
  * Keeps one review to a bounded cost and leaves Codex room to read files
  * before its context fills.
  */
-const defaultMaxInputBytes = 200_000;
+const defaultMaxInputBytes = 512_000;
 
 /**
  * Instructions are sent with every review, so by default they are kept to a
@@ -126,7 +125,6 @@ const pluginConfigurationSchema = z.strictObject({
       path: z.optional(z.string().check(z.refine(isAbsolute))),
     }),
   ),
-  conversation: z.optional(z.strictObject({ includeAssistant: z.optional(z.boolean()) })),
   reviewer: z.optional(
     z.strictObject({
       model: z.optional(z.string().check(z.minLength(1))),
@@ -176,7 +174,6 @@ export function parsePluginConfiguration(input: { options: unknown }): PluginCon
   return {
     nonexistentPath: options.nonexistentPath ?? "review",
     auditLog: auditConfiguration(options.auditLog),
-    conversation: { includeAssistant: options.conversation?.includeAssistant ?? false },
     reviewer: {
       ...reviewerConfiguration(reviewer),
       maxInputBytes,

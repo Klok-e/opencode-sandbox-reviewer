@@ -47,21 +47,6 @@ export async function withTimeout<T>(input: {
   }
 }
 
-export function textFromParts(input: {
-  parts: unknown[];
-  skipSyntheticOrIgnored?: boolean;
-}): string {
-  return input.parts
-    .flatMap((part) =>
-      isRecord(part) &&
-      typeof part.text === "string" &&
-      (!input.skipSyntheticOrIgnored || (part.type === "text" && !part.synthetic && !part.ignored))
-        ? [part.text]
-        : [],
-    )
-    .join("\n");
-}
-
 export function isRecord(input: unknown): input is Record<string, unknown> {
   return typeof input === "object" && input !== null;
 }

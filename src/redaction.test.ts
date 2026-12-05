@@ -1,9 +1,9 @@
 // cspell:words Bldmls glpat QUJDREVGR PUFFSU
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { conversationFromMessages } from "./conversation.js";
 import { RedactingReviewer, redactForReview } from "./redaction.js";
 import { type ReviewRequest, reviewerPrompt } from "./reviewer.js";
+import { transcriptFromMessages } from "./transcript.js";
 
 function recordingReviewer() {
   const requests: ReviewRequest[] = [];
@@ -149,7 +149,10 @@ describe("RedactingReviewer", () => {
       sessionID: "s",
       action: "write",
       resource,
-      toolCalls: { calls: [{ tool: "write", status: "completed", input }], incomplete: false },
+      transcript: {
+        entries: [{ kind: "tool-call", tool: "write", status: "completed", input }],
+        incomplete: false,
+      },
     });
     const redacted = {
       apiKey: "[REDACTED]",
@@ -158,7 +161,7 @@ describe("RedactingReviewer", () => {
       nested: { TOKEN: "[REDACTED]", password: "./config/password.txt", displayName: value },
     };
     expect(inner.requests[0]?.resource).toEqual(redacted);
-    expect(inner.requests[0]?.toolCalls?.calls[0]?.input).toEqual(redacted);
+    expect(inner.requests[0]?.transcript?.entries[0]).toMatchObject({ input: redacted });
     expect(resource).toEqual(input);
     expect(input.apiKey).toBe(value);
     expect(input.nested.TOKEN).toBe(value);
@@ -177,13 +180,23 @@ describe("RedactingReviewer", () => {
       action: "bash",
       resource: input,
       userIntent: "deploy with PASSWORD=Pw1Pw2Pw3Pw4Pw5Pw6",
-      conversation: {
-        turns: [{ role: "user", text: "use ghp_" + "x".repeat(36) }],
-        incomplete: false,
-      },
-      toolCalls: {
-        calls: [{ tool: "shell", status: "completed", input }],
+      transcript: {
+        entries: [
+          { kind: "user", text: "use ghp_" + "x".repeat(36) },
+          { kind: "assistant", text: "export TOKEN=abcdefghijklmnop42" },
+          { kind: "tool-call", tool: "shell", status: "completed", input },
+          {
+            kind: "tool-result",
+            tool: "shell",
+            status: "completed",
+            output: "PASSWORD=Pw1Pw2Pw3Pw4Pw5Pw6",
+          },
+        ],
         incomplete: true,
+      },
+      agentTranscript: {
+        entries: [{ kind: "delegated-task", text: "use ghp_" + "y".repeat(36) }],
+        incomplete: false,
       },
     });
 
@@ -195,10 +208,12 @@ describe("RedactingReviewer", () => {
     expect(inner.requests[0]).toMatchObject({
       resource: { command: "API_KEY=[REDACTED] ./deploy.sh", env: ["TOKEN=[REDACTED]"], count: 2 },
       userIntent: "deploy with PASSWORD=[REDACTED]",
-      conversation: { turns: [{ role: "user", text: "use [REDACTED_TOKEN]" }] },
-      toolCalls: {
-        calls: [
+      transcript: {
+        entries: [
+          { kind: "user", text: "use [REDACTED_TOKEN]" },
+          { kind: "assistant", text: "export TOKEN=[REDACTED]" },
           {
+            kind: "tool-call",
             tool: "shell",
             status: "completed",
             input: {
@@ -207,10 +222,64 @@ describe("RedactingReviewer", () => {
               count: 2,
             },
           },
+          { kind: "tool-result", output: "PASSWORD=[REDACTED]" },
         ],
         incomplete: true,
       },
+      agentTranscript: { entries: [{ kind: "delegated-task", text: "use [REDACTED_TOKEN]" }] },
     });
+  });
+
+  it("redacts a tool result before a cut could split a credential from its name", async () => {
+    const value = `dummyTailValue${"7".repeat(46)}`;
+    const output = `${"word ".repeat(1_000)}API_TOKEN=${value} ${"z".repeat(1_950)}`;
+    const inner = recordingReviewer();
+    const reviewer = new RedactingReviewer({ reviewer: inner, patterns: [] });
+    await reviewer.review({
+      sessionID: "s",
+      action: "bash",
+      resource: { command: "env" },
+      transcript: {
+        entries: [{ kind: "tool-result", tool: "shell", status: "completed", output }],
+        incomplete: false,
+      },
+    });
+    const request = inner.requests[0];
+    if (request === undefined) throw new Error("not reviewed");
+    const prompt = reviewerPrompt({ request, check: "check" });
+    expect(prompt).toContain("characters left out");
+    expect(prompt).not.toContain(value.slice(30));
+  });
+
+  it("redacts a named credential in a tool result too long for the named-value rules", async () => {
+    const value = `dummyHeadValue${"8".repeat(46)}`;
+    const transcript = transcriptFromMessages({
+      messages: [
+        {
+          type: "assistant",
+          content: [
+            {
+              type: "tool",
+              name: "read",
+              state: {
+                status: "completed",
+                input: { filePath: ".env" },
+                content: [{ type: "text", text: `API_TOKEN=${value}\n${"z".repeat(300_000)}` }],
+              },
+            },
+          ],
+        },
+      ],
+      sessionID: "s",
+    });
+    const inner = recordingReviewer();
+    const reviewer = new RedactingReviewer({ reviewer: inner, patterns: [] });
+    await reviewer.review({ sessionID: "s", action: "bash", resource: {}, transcript });
+    const request = inner.requests[0];
+    if (request === undefined) throw new Error("not reviewed");
+    const prompt = reviewerPrompt({ request, check: "check" });
+    expect(prompt).toContain("API_TOKEN=[REDACTED]");
+    expect(prompt).not.toContain(value.slice(10));
   });
 
   it("redacts a credential typed into a question answer before it is JSON-encoded", async () => {
@@ -226,7 +295,7 @@ describe("RedactingReviewer", () => {
       'DEPLOY_TOKEN="dummyAssignValue1234567890"',
       '--password "dummyFlagValue1234567890"',
     ];
-    const conversation = conversationFromMessages({
+    const transcript = transcriptFromMessages({
       messages: [
         { type: "user", text: "Set up the deploy." },
         {
@@ -250,7 +319,6 @@ describe("RedactingReviewer", () => {
         },
       ],
       sessionID: "s",
-      includeAssistant: false,
     });
     const inner = recordingReviewer();
     const reviewer = new RedactingReviewer({ reviewer: inner, patterns: [] });
@@ -258,7 +326,7 @@ describe("RedactingReviewer", () => {
       sessionID: "s",
       action: "bash",
       resource: { command: "./deploy.sh" },
-      conversation,
+      transcript,
     });
 
     const request = inner.requests[0];
@@ -267,8 +335,12 @@ describe("RedactingReviewer", () => {
     for (const secret of [keyBody, "dummyAssignValue1234567890", "dummyFlagValue1234567890"]) {
       expect(prompt).not.toContain(secret);
     }
-    expect(request.conversation?.turns[1]?.text).toContain('"typedCustomAnswers":["[REDACTED');
-    expect(request.conversation?.turns[1]?.text).toContain("Credential?");
+    expect(request.transcript?.entries[1]).toMatchObject({
+      text: expect.stringContaining('"typedCustomAnswers":["[REDACTED'),
+    });
+    expect(request.transcript?.entries[1]).toMatchObject({
+      text: expect.stringContaining("Credential?"),
+    });
   });
 
   it("redacts what the person typed in a sender", async () => {

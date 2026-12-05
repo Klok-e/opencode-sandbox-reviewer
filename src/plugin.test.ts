@@ -785,7 +785,7 @@ describe("sandbox reviewer plugin", () => {
     ]);
   });
 
-  it("includes recent tool calls from the requesting session in the review", async () => {
+  it("shows the root session's transcript without the call under review", async () => {
     const host = fixture();
     await host.setup();
     const input = { filePath: "notes.txt", content: "hello" };
@@ -793,17 +793,56 @@ describe("sandbox reviewer plugin", () => {
       { type: "user", text: "write notes" },
       {
         type: "assistant",
+        id: source.messageID,
         sessionID: "session-1",
-        content: [{ type: "tool", name: "write", state: { status: "completed", input } }],
+        content: [
+          { type: "text", text: "Writing." },
+          { type: "tool", id: "call-0", name: "write", state: { status: "running", input } },
+          {
+            type: "tool",
+            id: source.id,
+            name: "shell",
+            state: { status: "running", input: { command } },
+          },
+        ],
       },
     ]);
     await host.evaluate(askEvent());
-    expect(host.review).toHaveBeenCalledWith(
-      expect.objectContaining({
-        userIntent: "write notes",
-        toolCalls: { calls: [{ tool: "write", status: "completed", input }], incomplete: false },
-      }),
-    );
+    const request = host.review.mock.lastCall?.[0];
+    expect(request).toMatchObject({
+      userIntent: "write notes",
+      transcript: {
+        entries: [
+          { kind: "user", text: "write notes" },
+          { kind: "assistant", text: "Writing." },
+          { kind: "tool-call", tool: "write", status: "running", input },
+        ],
+        incomplete: false,
+      },
+    });
+    expect(request).not.toHaveProperty("agentTranscript");
+  });
+
+  it("shows a subagent's own transcript beside its root's", async () => {
+    const host = fixture();
+    await host.setup();
+    host.context.session.get.mockImplementation((async ({ sessionID }: { sessionID: string }) =>
+      sessionID === "session-1"
+        ? { id: "session-1", parentID: "root" }
+        : { id: sessionID }) as never);
+    host.load.mockImplementation((async ({ sessionID }: { sessionID: string }) =>
+      sessionID === "root"
+        ? [{ type: "user", text: "tidy the repo" }]
+        : [{ type: "user", text: "delete build/" }]) as never);
+    await host.evaluate(askEvent());
+    expect(host.review.mock.lastCall?.[0]).toMatchObject({
+      userIntent: "tidy the repo",
+      transcript: { entries: [{ kind: "user", text: "tidy the repo" }], incomplete: false },
+      agentTranscript: {
+        entries: [{ kind: "delegated-task", text: "delete build/" }],
+        incomplete: false,
+      },
+    });
   });
 
   it("shows the snapshot of a session an agent messaged beside its own conversation", async () => {
@@ -819,7 +858,7 @@ describe("sandbox reviewer plugin", () => {
     expect(host.review).toHaveBeenCalledWith(
       expect.objectContaining({
         userIntent: undefined,
-        conversation: { turns: [], incomplete: false },
+        transcript: { entries: [], incomplete: false },
         senderMessages: expect.objectContaining(sender),
       }),
     );

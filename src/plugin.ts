@@ -5,13 +5,6 @@ import type { Plugin } from "@opencode/plugin";
 
 import { parsePluginConfiguration } from "./config.js";
 import {
-  conversationFromMessages,
-  HISTORY_TIMEOUT_MS,
-  readConversation,
-  toolCallsFromMessages,
-} from "./conversation.js";
-import type { LivePrompt, ToolCallContext } from "./conversation.js";
-import {
   createToolReviewCheck,
   externalToolAction,
   protectedEditAction,
@@ -22,7 +15,7 @@ import { discardsWork, gitStatus, type RunGit } from "./git-status.js";
 import { missingTarget, targetedPaths } from "./path-guard.js";
 import { loadProjectConfiguration, type ProjectConfiguration } from "./project-config.js";
 import { createReviewCounter } from "./review-counter.js";
-import { sanitizeReason } from "./reviewer.js";
+import { type ReviewRequest, sanitizeReason } from "./reviewer.js";
 import { type ReviewCounts, ReviewCountsRpc } from "./rpc.js";
 import type { SandboxDriver } from "./sandbox.js";
 import { senderMessagesOf, unavailableSenderMessages } from "./sender-messages.js";
@@ -33,6 +26,13 @@ import {
 } from "./session-root.js";
 import type { PluginDependencies } from "./shared.js";
 import { isRecord, reviewAsk, withTimeout } from "./shared.js";
+import {
+  type CallReference,
+  HISTORY_TIMEOUT_MS,
+  type LivePrompt,
+  readTranscript,
+  transcriptFromMessages,
+} from "./transcript.js";
 
 const pluginID = "opencode-sandbox-reviewer";
 
@@ -282,15 +282,22 @@ export function createPlugin(
       });
 
       const intents = new Map<string, LivePrompt>();
-      const conversation = (sessionID: string) =>
-        readConversation({
-          latest: () => intents.get(sessionID),
+      /** `delegated`: a subagent's history, whose prompts come from the parent agent. */
+      const transcript = (input: {
+        sessionID: string;
+        delegated: boolean;
+        reviewedCall: CallReference | undefined;
+      }) =>
+        readTranscript({
+          latest: () => intents.get(input.sessionID),
+          delegated: input.delegated,
           load: async (live) =>
-            conversationFromMessages({
-              messages: await context.session.context({ sessionID }),
-              sessionID,
-              includeAssistant: configuration.conversation.includeAssistant,
+            transcriptFromMessages({
+              messages: await context.session.context({ sessionID: input.sessionID }),
+              sessionID: input.sessionID,
+              delegated: input.delegated,
               ...(live === undefined ? {} : { live }),
+              ...(input.reviewedCall === undefined ? {} : { reviewedCall: input.reviewedCall }),
             }),
         });
       const senderMessages = async (sessionID: string) => {
@@ -306,19 +313,36 @@ export function createPlugin(
           return unavailableSenderMessages();
         }
       };
-      const reviewContext = async (sessionID: string) => {
-        const [read, sender] = await Promise.all([
-          conversation(sessionID),
-          senderMessages(sessionID),
+      /**
+       * The root session's intent and transcript, and the requester's own
+       * transcript when it is not the root: a subagent, or a session whose
+       * root is unknown, which then carries no intent.
+       */
+      const reviewContext = async (input: {
+        sessionID: string;
+        root: string | undefined;
+        reviewedCall: CallReference | undefined;
+      }): Promise<Omit<ReviewRequest, "sessionID" | "action" | "resource">> => {
+        const { sessionID, root, reviewedCall } = input;
+        const [rootContext, sender, agent] = await Promise.all([
+          root === undefined
+            ? { transcript: { entries: [], incomplete: true } }
+            : transcript({ sessionID: root, delegated: false, reviewedCall }),
+          root === undefined ? undefined : senderMessages(root),
+          root === sessionID ? undefined : transcript({ sessionID, delegated: true, reviewedCall }),
         ]);
-        return { ...read, ...(sender === undefined ? {} : { senderMessages: sender }) };
+        return {
+          ...rootContext,
+          ...(agent === undefined ? {} : { agentTranscript: agent.transcript }),
+          ...(sender === undefined ? {} : { senderMessages: sender }),
+        };
       };
       // Subagent (child) sessions are prompted by the parent agent, not by the
       // person, so the person's intent is read from the root session.
       const rootSession = createRootSessionResolver(async (sessionID) =>
         parentIdentifier(await context.session.get({ sessionID })),
       );
-      const tracker = createIntentTracker({ rootSession, conversation: reviewContext });
+      const tracker = createIntentTracker({ rootSession });
       await reviewCounts.register(context);
       // The requesting session is counted at once; its root once the lookup
       // succeeds, which a slow or failing session store can delay.
@@ -337,25 +361,6 @@ export function createPlugin(
           if (late !== input.sessionID)
             await counter.record({ sessionIDs: [late], denied: input.denied });
           return;
-        }
-      };
-      /** What the requesting session itself did, from its own history. */
-      const toolCalls = async (sessionID: string): Promise<ToolCallContext> => {
-        try {
-          const live = intents.get(sessionID);
-          return await withTimeout({
-            promise: context.session.context({ sessionID }).then((messages) =>
-              toolCallsFromMessages({
-                messages,
-                sessionID,
-                ...(live === undefined ? {} : { live }),
-              }),
-            ),
-            ms: 1_000,
-            message: "Session history timed out.",
-          });
-        } catch {
-          return { calls: [], incomplete: true };
         }
       };
 
@@ -409,6 +414,10 @@ export function createPlugin(
               }
             : {}),
         };
+        const reviewedCall =
+          ask.source?.type === "tool"
+            ? { messageID: ask.source.messageID, id: ask.source.id }
+            : undefined;
         const { result: outcome } = await tracker.review(ask.sessionID, async (intent) =>
           reviewAsk({
             reviewer,
@@ -416,8 +425,11 @@ export function createPlugin(
               sessionID: ask.sessionID,
               action: ask.action,
               resource,
-              ...(await intent.context()),
-              toolCalls: await toolCalls(ask.sessionID),
+              ...(await reviewContext({
+                sessionID: ask.sessionID,
+                root: intent.root,
+                reviewedCall,
+              })),
             },
           }),
         );

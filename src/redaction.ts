@@ -1,8 +1,8 @@
 // cspell:words apikey pousr glpat
-import { type ConversationContext, mapQuestionAnswerStrings } from "./conversation.js";
 import type { Reviewer, ReviewRequest, ReviewVerdict } from "./reviewer.js";
 import type { SenderMessages } from "./sender-messages.js";
 import { isRecord } from "./shared.js";
+import { mapQuestionAnswerStrings, type Transcript, type TranscriptEntry } from "./transcript.js";
 
 /**
  * Replaces common credentials in a log line: private keys, authorization
@@ -135,10 +135,10 @@ function redactInContext(text: string): string {
 }
 
 /**
- * Hands the reviewer a copy of the operation, the user's intent, the
- * conversation and the tool calls with credentials replaced, so they never
- * reach a model provider. The original objects are never changed: they are
- * the live tool input OpenCode runs.
+ * Hands the reviewer a copy of the operation, the user's intent and the
+ * transcripts with credentials replaced, so they never reach a model
+ * provider. The original objects are never changed: they are the live tool
+ * input OpenCode runs.
  */
 export class RedactingReviewer implements Reviewer {
   readonly #reviewer: Reviewer;
@@ -157,17 +157,6 @@ export class RedactingReviewer implements Reviewer {
     const verdict = await this.#reviewer.review({
       ...input,
       resource: redactedCopy({ value: input.resource, redact: this.#redact }),
-      ...(input.toolCalls === undefined
-        ? {}
-        : {
-            toolCalls: {
-              ...input.toolCalls,
-              calls: input.toolCalls.calls.map((call) => ({
-                ...call,
-                input: redactedCopy({ value: call.input, redact: this.#redact }),
-              })),
-            },
-          }),
       ...(input.userIntent === undefined ? {} : { userIntent: this.#redact(input.userIntent) }),
       ...(input.senderMessages === undefined
         ? {}
@@ -177,11 +166,16 @@ export class RedactingReviewer implements Reviewer {
               redact: this.#redact,
             }) as SenderMessages,
           }),
-      ...(input.conversation === undefined
+      ...(input.transcript === undefined
         ? {}
         : {
-            conversation: redactedConversation({
-              conversation: input.conversation,
+            transcript: redactedTranscript({ transcript: input.transcript, redact: this.#redact }),
+          }),
+      ...(input.agentTranscript === undefined
+        ? {}
+        : {
+            agentTranscript: redactedTranscript({
+              transcript: input.agentTranscript,
               redact: this.#redact,
             }),
           }),
@@ -192,21 +186,35 @@ export class RedactingReviewer implements Reviewer {
   }
 }
 
-function redactedConversation(input: {
-  conversation: ConversationContext;
+function redactedTranscript(input: {
+  transcript: Transcript;
   redact: (text: string) => string;
-}): ConversationContext {
+}): Transcript {
+  const { redact } = input;
   return {
-    ...input.conversation,
-    turns: input.conversation.turns.map((turn) => ({
-      ...turn,
-      // A question-answer turn is JSON-encoded: redact each answer before the
-      // encoding escapes the newlines and quotes the rules look for.
-      text:
-        (turn.source === "question-answer"
-          ? mapQuestionAnswerStrings({ text: turn.text, map: input.redact })
-          : undefined) ?? input.redact(turn.text),
-    })),
+    ...input.transcript,
+    entries: input.transcript.entries.map((entry): TranscriptEntry => {
+      switch (entry.kind) {
+        case "tool-call":
+          return { ...entry, input: redactedCopy({ value: entry.input, redact }) };
+        case "tool-result":
+          return { ...entry, output: redact(entry.output) };
+        case "user":
+          return {
+            ...entry,
+            // A question answer is JSON-encoded: redact each answer before the
+            // encoding escapes the newlines and quotes the rules look for.
+            text:
+              (entry.source === "question-answer"
+                ? mapQuestionAnswerStrings({ text: entry.text, map: redact })
+                : undefined) ?? redact(entry.text),
+          };
+        case "omitted":
+          return entry;
+        default:
+          return { ...entry, text: redact(entry.text) };
+      }
+    }),
   };
 }
 

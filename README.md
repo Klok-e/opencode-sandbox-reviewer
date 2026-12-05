@@ -243,25 +243,38 @@ Set them only in configuration you trust: they can widen what is allowed.
 - **`gitStatus`** for a shell command that can discard work (`git reset/checkout/restore/clean/stash/switch`,
   `rm -r`): `git status --porcelain --branch` of its directory, run by the plugin with
   `core.fsmonitor` off, so the reviewer can tell whether anything uncommitted would be lost.
-- **The conversation** of the root session: up to 8 recent turns / 12,000 characters. Each user
-  turn comes with the assistant message it replies to, and completed `question` answers come with
-  their question. Only user turns authorize anything; an accepted proposal or a selected answer
-  authorizes exactly the action it concretely names. `conversation.includeAssistant: true` adds the
-  rest of the assistant text as untrusted context. Subagent sessions read the root session's
-  conversation.
+- **`transcript`**: the root session's history in order, as Codex's Guardian shows it: user turns,
+  assistant text, tool calls with their inputs, and tool results. Reasoning and compaction summaries
+  are left out, and so is the call under review, which the request describes. A completed `question`
+  call is shown as the user's answers with their questions. Only user turns authorize anything: an
+  accepted proposal or a selected answer authorizes exactly the action it concretely names, and
+  content the user explicitly told the agent to follow can supply instructions within that request.
+  Assistant text and tool results are untrusted context.
+- **`agentTranscript`**, when a subagent requested the operation: that subagent's own history in the
+  same form. Its prompts come from the parent agent, so they are shown as `delegated-task` entries,
+  which authorize nothing.
 - **`senderMessages`**, for a session that another session's agent messaged: up to 3 recent messages
   the person typed in the sender, each with the assistant text before it, as Codex shows them. The
   plugin that delivers the message stores this snapshot in the target's metadata (`sessions.sender`)
   at delivery, and the next delivery replaces it; the sender is not read again. A note beside it
   says that it is partial and transfers no permission. The delivered message is not a user turn.
-- **`toolCalls`**: the requesting session's own tool calls since its latest user message, inputs
-  only, never results (tool output is where injected text comes from). Lookups (`read`, `glob`,
-  `grep`, `list`, `lsp`, `question`, `todowrite`, `skill`) are left out; the newest 20 calls within
-  12,000 characters are kept, and strings over 1,000 characters are cut. This shows the reviewer,
-  for example, that the agent wrote the script it now asks to run.
+
+Each transcript follows Codex's limits for a synchronous review, with a token counted as four
+characters. User turns are kept first, newest first, within 80,000 characters. Assistant text
+shares that budget, and tool calls and results get 40,000 characters of their own. Besides user
+turns, at most 40 entries are kept, newest first, with the 5 newest tool entries considered first.
+Longer text keeps both ends: 20,000 characters of a user turn or assistant text, and 4,000 of a tool
+result or of each string in a tool call's input. History text is first cut only to 4,000 characters
+beyond these limits on each side, then redacted, then cut to them, so a credential that crosses the
+final cut is redacted whole. An `omitted` entry stands where
+entries were left out, so a user turn never reads as the reply to older assistant text. When the
+whole prompt would still exceed
+`reviewer.maxInputBytes`, the oldest entries are left out until it fits: first the root session's
+entries other than user turns, then the subagent's, then user turns. Anything left out or cut marks
+the transcript incomplete.
 
 A message you send while a review runs restarts it with that message. History reads time out after
-one second and mark the context incomplete.
+one second and mark the transcript incomplete.
 
 ### Credentials
 
@@ -277,7 +290,8 @@ turn it off with `reviewer.redact.enabled: false`. Codex can still read credenti
 - `reviewer.timeoutMs` (default 120,000) bounds each review; `reviewer.maxReviewAttempts` (1–5,
   default 1) retries a failed one from scratch; `reviewer.maxConcurrentReviews` (1–32, default 4)
   caps reviews in flight, and a review that waits longer than `timeoutMs` for a slot fails.
-- A prompt over `reviewer.maxInputBytes` (default 200,000 UTF-8 bytes) is never sent in part.
+- A prompt over `reviewer.maxInputBytes` (default 512,000 UTF-8 bytes) is never sent in part: the
+  oldest transcript entries are left out until it fits, and a request too large on its own fails.
 - A failed review denies the request with the cause.
 - `nonexistentPath: "deny"` denies a `read`, `external_directory`, `grep` or `glob` request whose
   every target is missing, without a review.
@@ -314,13 +328,12 @@ conversation are never written. The file is opened without following symlinks an
 | `reviewer.model`                | Codex's own                          |
 | `reviewer.sdkPath`              | the plugin's own `@openai/codex-sdk` |
 | `reviewer.timeoutMs`            | 120,000                              |
-| `reviewer.maxInputBytes`        | 200,000                              |
+| `reviewer.maxInputBytes`        | 512,000                              |
 | `reviewer.instructions`         | `defaultInstructions`                |
 | `reviewer.maxInstructionsChars` | 4,000                                |
 | `reviewer.maxConcurrentReviews` | 4                                    |
 | `reviewer.maxReviewAttempts`    | 1                                    |
 | `reviewer.redact`               | on, no extra patterns                |
-| `conversation.includeAssistant` | `false`                              |
 | `nonexistentPath`               | `"review"`                           |
 | `auditLog`                      | off                                  |
 | `sandbox.allowWrite`            | `[]`                                 |

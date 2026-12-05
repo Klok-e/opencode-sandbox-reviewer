@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import type { CodexOptions, RunResult, ThreadOptions, TurnOptions } from "@openai/codex-sdk";
 
 import type { PluginConfiguration } from "./config.js";
+import { withoutOldestEntries } from "./review-state.js";
 import {
   OversizeError,
   parseVerdict,
@@ -47,26 +48,28 @@ const codexReviewerInstructions =
 
 /**
  * The review prompt and its check. An over-long prompt would be compacted or
- * cut, and the reviewer would judge a summary, so it is refused here instead.
+ * cut, and the reviewer would judge a summary, so the oldest transcript
+ * entries are left out until it fits, and a prompt that still does not fit
+ * is refused here instead.
  */
 export function reviewPrompt(input: {
   request: ReviewRequest;
   configuration: PluginConfiguration;
 }): { text: string; check: string } {
   const check = reviewCheck();
-  const text = reviewerPrompt({
-    request: input.request,
-    instructions: input.configuration.reviewer.instructions,
-    check,
-  });
-  const { maxInputBytes } = input.configuration.reviewer;
-  const bytes = Buffer.byteLength(text, "utf8");
-  if (bytes > maxInputBytes) {
-    throw new OversizeError(
-      `Operation too large for the reviewer (${bytes.toLocaleString("en-US")} bytes, limit ${maxInputBytes.toLocaleString("en-US")}).`,
-    );
+  const { instructions, maxInputBytes } = input.configuration.reviewer;
+  let request: ReviewRequest | undefined = input.request;
+  for (;;) {
+    const text = reviewerPrompt({ request, instructions, check });
+    const bytes = Buffer.byteLength(text, "utf8");
+    if (bytes <= maxInputBytes) return { text, check };
+    request = withoutOldestEntries({ request, bytes: bytes - maxInputBytes });
+    if (request === undefined) {
+      throw new OversizeError(
+        `Operation too large for the reviewer (${bytes.toLocaleString("en-US")} bytes, limit ${maxInputBytes.toLocaleString("en-US")}).`,
+      );
+    }
   }
-  return { text, check };
 }
 
 /**

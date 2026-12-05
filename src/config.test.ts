@@ -9,9 +9,8 @@ describe("parsePluginConfiguration", () => {
     expect(parsePluginConfiguration({ options: undefined })).toEqual({
       nonexistentPath: "review",
       auditLog: { enabled: false, includeCommand: false },
-      conversation: { includeAssistant: false },
       reviewer: {
-        maxInputBytes: 200_000,
+        maxInputBytes: 512_000,
         instructions: defaultInstructions.join("\n"),
         maxInstructionsChars: 4_000,
         timeoutMs: 120_000,
@@ -31,7 +30,6 @@ describe("parsePluginConfiguration", () => {
     const options = {
       nonexistentPath: "deny",
       auditLog: { enabled: true, includeCommand: true, path },
-      conversation: { includeAssistant: true },
       reviewer: {
         model: "codex",
         sdkPath,
@@ -74,7 +72,6 @@ describe("parsePluginConfiguration", () => {
     ["auditLog.enabled", { auditLog: { enabled: 1 } }],
     ["auditLog.includeCommand", { auditLog: { includeCommand: "yes" } }],
     ["auditLog.path", { auditLog: { path: "relative.jsonl" } }],
-    ["includeAssistant", { conversation: { includeAssistant: "yes" } }],
     ["model", { reviewer: { model: "" } }],
     ["sdkPath", { reviewer: { sdkPath: "relative" } }],
     ...[999, 4_000_001, 1_000.5].map<[string, unknown]>((maxInputBytes) => [
@@ -120,7 +117,7 @@ describe("parsePluginConfiguration", () => {
   it.each([
     { mode: "all-tools" },
     { auditLog: { extra: true } },
-    { conversation: { enabled: false } },
+    { conversation: { includeAssistant: true } },
     { reviewer: { backend: "agent" } },
     { reviewer: { redact: { apiKeys: [] } } },
     { sandbox: { extra: true } },

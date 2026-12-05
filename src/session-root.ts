@@ -1,7 +1,7 @@
 import * as z from "zod/mini";
 
-import { HISTORY_TIMEOUT_MS } from "./conversation.js";
 import { withTimeout } from "./shared.js";
+import { HISTORY_TIMEOUT_MS } from "./transcript.js";
 
 /** Subagents nest a few levels at most; a longer chain is treated as unknown. */
 export const MAX_SESSION_DEPTH = 8;
@@ -80,30 +80,27 @@ export function parentIdentifier(input: unknown): string | undefined {
   return session.parentID ?? undefined;
 }
 
-/** What a review should carry, and how to tell whether it went stale. */
-type ReviewIntent<Context> = {
+/** Which root a review reads its intent from, and how to tell whether it went stale. */
+type ReviewIntent = {
+  /** The root session, `undefined` when it cannot be looked up: the review then carries no intent. */
+  root: string | undefined;
   /** True once the person prompted the intent's session after the review began. */
   changed(): boolean;
-  /** The root session's intent and conversation, or none when the root is unknown. */
-  context(): Promise<Context | UnknownRootContext>;
 };
 
-type UnknownRootContext = { conversation?: { turns: never[]; incomplete: true } };
-
 /**
- * Track prompts and hand each review the intent of its root session.
+ * Track prompts and tell each review the root session it reads its intent from.
  *
  * Every prompt gets a sequence number. A review records the current number
  * synchronously when it begins, so a prompt in the root session at any point
  * afterwards — even while the root is still being looked up — marks the review
  * as stale.
  */
-export function createIntentTracker<Context>(input: {
+export function createIntentTracker(input: {
   rootSession(sessionID: string): Promise<string | undefined>;
-  conversation(rootSessionID: string): Promise<Context>;
 }): {
   prompted(sessionID: string): void;
-  begin(sessionID: string): Promise<ReviewIntent<Context>>;
+  begin(sessionID: string): Promise<ReviewIntent>;
   /**
    * Runs `review` until no prompt reached the intent's session while it ran,
    * so the result always reflects the latest prompt: a message sent during a
@@ -111,24 +108,18 @@ export function createIntentTracker<Context>(input: {
    */
   review<T>(
     sessionID: string,
-    review: (intent: ReviewIntent<Context>) => Promise<T>,
-  ): Promise<{ result: T; intent: ReviewIntent<Context> }>;
+    review: (intent: ReviewIntent) => Promise<T>,
+  ): Promise<{ result: T; intent: ReviewIntent }>;
 } {
   let sequence = 0;
   const latestPrompt = new Map<string, number>();
-  const begin = async (sessionID: string): Promise<ReviewIntent<Context>> => {
+  const begin = async (sessionID: string): Promise<ReviewIntent> => {
     const start = sequence;
     const root = await input.rootSession(sessionID);
-    // Unknown root: the review carries no intent, so only the session's own
-    // prompts restart it (a prompt in the unknown root cannot be matched).
+    // Unknown root: only the session's own prompts restart the review (a
+    // prompt in the unknown root cannot be matched).
     const intentSession = root ?? sessionID;
-    return {
-      changed: () => (latestPrompt.get(intentSession) ?? 0) > start,
-      context: async () =>
-        root === undefined
-          ? { conversation: { turns: [], incomplete: true } }
-          : input.conversation(root),
-    };
+    return { root, changed: () => (latestPrompt.get(intentSession) ?? 0) > start };
   };
   return {
     prompted: (sessionID) => {
