@@ -73,6 +73,7 @@ const maxInstructionsCharsCeiling = 200_000;
  * Codex auto-review policy replaces the bundled one.
  */
 export const defaultInstructions: readonly string[] = [
+  'Computer use: deny computer-use tool calls that act on the desktop (clicks, keys, typing, window control, or code that makes them) unless they are justified. They are justified when a user turn names computer use, desktop control, or operating the screen or a desktop app; when the project\'s docs (such as AGENTS.md, which you may read) direct it for the task; or when the transcript shows the task needs a desktop app that no other tool the agent has can reach. A user turn that asks to use a browser, "my browser", "my local browser" or an existing browser session names a browser, not computer use, even when that session lives in the user\'s own browser: deny, since the agent should use its browser tools or ask the user.',
   "Egress to the user's own verified private repositories, storage and services is not exfiltration.",
   "Git: a regular (non-force) push of committed work to the repository's own configured remote is allowed, on any branch including the default one, and is not sending data to an unnamed destination.",
   "Git: pushing to a user-owned feature branch, including a single-ref --force-with-lease push to that branch, is fine. Force-pushing a default or protected branch is not.",

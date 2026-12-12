@@ -228,8 +228,8 @@ Like Codex's auto-review policy, it comes in layers, and each one that is set re
 it whole:
 
 1. The default instructions, `defaultInstructions` in `src/config.ts`: pushes to the repository's
-   own remote, credential probing, resolving the targets of destructive commands, and browser and
-   desktop control.
+   own remote, credential probing, resolving the targets of destructive commands, browser and
+   desktop control, and when computer use is justified.
 2. `reviewer.instructions` in the plugin options.
 3. `reviewer.instructions` in a trusted project's
    [`.opencode/sandbox-reviewer.jsonc`](#project-settings).
