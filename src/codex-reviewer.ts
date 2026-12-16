@@ -156,8 +156,9 @@ export class CodexReviewer implements Reviewer {
       if (abortController.signal.aborted) throw new Error("Reviewer timed out.", { cause: error });
       throw error;
     } finally {
+      // No abort here: once the SDK has dropped the child's error listener, an
+      // abort makes Node emit an AbortError that nothing handles.
       clearTimeout(timeout);
-      abortController.abort();
     }
   }
 

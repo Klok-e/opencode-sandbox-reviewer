@@ -211,6 +211,26 @@ describe("CodexReviewer", () => {
     await expect(reviewer.review(request)).rejects.toThrow("turn failed");
   });
 
+  it("does not abort the turn's signal after the turn ends", async () => {
+    let signal: AbortSignal | undefined;
+    const reviewer = new CodexReviewer({
+      configuration: configuration(),
+      directory: "/work/project",
+      findCodexBinary,
+      runCodexCli: noMcpServers,
+      loadCodex: async () =>
+        fakeCodex({
+          run: async (options) => {
+            signal = options.signal;
+            throw new Error("turn failed");
+          },
+        }),
+    });
+
+    await expect(reviewer.review(request)).rejects.toThrow("turn failed");
+    expect(signal?.aborted).toBe(false);
+  });
+
   it("aborts the turn when the review times out", async () => {
     let signal: AbortSignal | undefined;
     const reviewer = new CodexReviewer({
