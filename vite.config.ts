@@ -75,6 +75,11 @@ export default defineConfig({
     ignorePatterns: ["dist/**", "coverage/**", "*.d.ts", "node_modules/**"],
     overrides: [
       {
+        // The desktop app's modules are typed as `export =`.
+        files: ["gui/**"],
+        rules: { "import/default": "off" },
+      },
+      {
         files: ["**/*.test.ts"],
         rules: {
           "typescript/no-explicit-any": "off",

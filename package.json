@@ -34,16 +34,17 @@
         "default": "./dist/index.cjs"
       }
     },
-    "./gui-experimental": "./dist/gui-experimental.cjs"
+    "./gui-experimental": "./gui/plugin.toml"
   },
   "main": "dist/index.cjs",
   "module": "dist/index.js",
   "types": "dist/index.d.ts",
   "files": [
-    "dist"
+    "dist",
+    "gui"
   ],
   "scripts": {
-    "build": "vp pack && vp build --config vite.gui.config.ts",
+    "build": "vp pack",
     "check": "vp check --deny-warnings && pnpm run typecheck",
     "cicheck": "pnpm run cicheck:code && pnpm run cicheck:content",
     "cicheck:code": "pnpm run check && pnpm run test",
@@ -52,7 +53,7 @@
     "fix": "vp check --fix",
     "fmt": "vp fmt",
     "fmt:check": "vp fmt --check",
-    "generate": "pnpm dlx rulesync@latest generate",
+    "generate": "pnpm dlx rulesync@50.0.0 generate",
     "knip": "knip",
     "oxlint": "vp lint --max-warnings 0",
     "oxlint:fix": "vp lint --fix --max-warnings 0",
@@ -63,7 +64,7 @@
     "test": "vp test run --silent=true",
     "test:coverage": "vp test run --coverage --silent=true",
     "test:watch": "vp test --silent=true",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit && tsc -p gui"
   },
   "dependencies": {
     "@anthropic-ai/sandbox-runtime": "0.0.83",
@@ -71,7 +72,7 @@
   },
   "devDependencies": {
     "@openai/codex-sdk": "0.169.0",
-    "@opencode/plugin": "2.3.0",
+    "@opencode/plugin": "2.6.3",
     "@secretlint/secretlint-rule-preset-recommend": "13.1.0",
     "@tsconfig/node22": "22.0.7",
     "@types/node": "26.6.6",
@@ -81,10 +82,8 @@
     "oxfmt": "0.79.0",
     "oxlint": "1.94.0",
     "secretlint": "14.0.1",
-    "solid-js": "1.9.17",
     "sort-package-json": "4.1.0",
     "typescript": "7.0.2",
-    "vite-plugin-solid": "2.11.17",
     "vite-plus": "1.6.0",
     "vitest": "5.1.0"
   },

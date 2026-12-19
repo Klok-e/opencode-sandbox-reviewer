@@ -1,0 +1,8 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "opencode-sandbox-reviewer"
+name = "Sandbox reviewer"
+version = "0.1.0"
+contract = "1.22"
+entry = "init.ts"
+description = "Shows how many permission requests the reviewer judged and denied in the session"
+capabilities = ["server-rpc"]

@@ -7,10 +7,8 @@
     "declarationMap": true,
     "sourceMap": true,
     "noUncheckedIndexedAccess": true,
-    "exactOptionalPropertyTypes": false,
-    "jsx": "preserve",
-    "jsxImportSource": "solid-js"
+    "exactOptionalPropertyTypes": false
   },
-  "include": ["src/**/*.ts", "src/**/*.tsx", "*.config.ts", "knip.ts"],
+  "include": ["src/**/*.ts", "*.config.ts", "knip.ts"],
   "exclude": ["node_modules", "dist"]
 }
