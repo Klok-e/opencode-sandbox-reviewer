@@ -21,11 +21,13 @@ export const TRANSCRIPT_LIMITS = {
 /**
  * One entry of a session's history. `question-answer`: a user answer from a
  * completed question tool call. `delegated-task`: a prompt of a subagent
- * session, written by the parent agent. `omitted`: where entries were left out.
+ * session, written by the parent agent. `agent-message`: a message another
+ * session's agent sent. `omitted`: where entries were left out.
  */
 export type TranscriptEntry =
   | { kind: "user"; text: string; source?: "question-answer" }
   | { kind: "delegated-task"; text: string }
+  | { kind: "agent-message"; text: string }
   | { kind: "assistant"; text: string }
   | { kind: "tool-call"; tool: string; status: string; input: unknown }
   | { kind: "tool-result"; tool: string; status: string; output: string }
@@ -43,6 +45,18 @@ export type LivePrompt = { id: string; text: string };
 
 /** A tool call in a session's history: the message holding it and its call ID. */
 export type CallReference = { messageID: string; id: string };
+
+/**
+ * The metadata of a message or prompt that an agent sent with OpenCode's
+ * session tools, which deliver it as a user message. They name the sending
+ * session in it: `{ sessionOrigin: { sessionID } }`.
+ */
+export function sessionOrigin(metadata: unknown): { sessionID: string | undefined } | undefined {
+  if (!isRecord(metadata) || metadata.sessionOrigin === undefined) return undefined;
+  const origin = metadata.sessionOrigin;
+  const sessionID = isRecord(origin) ? origin.sessionID : undefined;
+  return { sessionID: typeof sessionID === "string" ? sessionID : undefined };
+}
 
 function isTool(entry: TranscriptEntry): boolean {
   return entry.kind === "tool-call" || entry.kind === "tool-result";
@@ -146,7 +160,20 @@ const REDACTION_MARGIN_CHARS = 4_000;
  * limits, since redaction runs between the two. A live prompt missing from
  * the history is placed by its message ID, which orders messages by creation.
  */
-export function transcriptFromMessages(input: {
+export function transcriptFromMessages(input: HistoryInput): Transcript {
+  const { entries, incomplete } = entriesFromMessages(input);
+  const cut = { value: false };
+  const loose = entries.map((entry) =>
+    shortEntry({ entry, cut, extra: 2 * REDACTION_MARGIN_CHARS }),
+  );
+  const kept = selectedEntries(loose.map((entry) => shortEntry({ entry, cut: { value: false } })));
+  return {
+    entries: withOmissions({ entries: loose, kept: (_, index) => kept.has(index) }),
+    incomplete: incomplete || cut.value || kept.size !== loose.length,
+  };
+}
+
+type HistoryInput = {
   messages: unknown;
   sessionID: string;
   /** A subagent's history, whose prompts the parent agent wrote. */
@@ -154,7 +181,10 @@ export function transcriptFromMessages(input: {
   live?: LivePrompt;
   /** The call under review, which the request itself describes. */
   reviewedCall?: CallReference;
-}): Transcript {
+};
+
+/** Every entry of a session's history, whole. */
+export function entriesFromMessages(input: HistoryInput): Transcript {
   const entries: TranscriptEntry[] = [];
   let incomplete = false;
   for (const message of withLivePrompt({
@@ -171,7 +201,7 @@ export function transcriptFromMessages(input: {
     if (excludedMessage(message)) continue;
     if (message.type === "user") {
       const text = typeof message.text === "string" ? message.text : "";
-      entries.push(input.delegated ? { kind: "delegated-task", text } : { kind: "user", text });
+      entries.push({ kind: promptKind({ message, delegated: input.delegated }), text });
       continue;
     }
     if (message.type !== "assistant") continue;
@@ -182,15 +212,15 @@ export function transcriptFromMessages(input: {
     });
     incomplete ||= omitted;
   }
-  const cut = { value: false };
-  const loose = entries.map((entry) =>
-    shortEntry({ entry, cut, extra: 2 * REDACTION_MARGIN_CHARS }),
-  );
-  const kept = selectedEntries(loose.map((entry) => shortEntry({ entry, cut: { value: false } })));
-  return {
-    entries: withOmissions({ entries: loose, kept: (_, index) => kept.has(index) }),
-    incomplete: incomplete || cut.value || kept.size !== loose.length,
-  };
+  return { entries, incomplete };
+}
+
+function promptKind(input: {
+  message: Record<string, unknown>;
+  delegated: boolean | undefined;
+}): "agent-message" | "delegated-task" | "user" {
+  if (sessionOrigin(input.message.metadata) !== undefined) return "agent-message";
+  return input.delegated ? "delegated-task" : "user";
 }
 
 /**

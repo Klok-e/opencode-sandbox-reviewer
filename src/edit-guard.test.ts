@@ -106,6 +106,7 @@ describe("protectedTargets", () => {
           "docs/AGENTS.md",
           "AGENTS.md.bak",
         ],
+        denyWrite: [],
       }),
     ).toEqual([
       join(directory, "AGENTS.md"),
@@ -124,8 +125,22 @@ describe("protectedTargets", () => {
     });
     symlinkSync(elsewhere, join(directory, ".opencode"));
     symlinkSync(elsewhere, join(directory, "alias"));
-    expect(await protectedTargets({ directory, paths: ["alias/plugin.ts"] })).toEqual([
-      join(directory, "alias", "plugin.ts"),
+    expect(
+      await protectedTargets({ directory, paths: ["alias/plugin.ts"], denyWrite: [] }),
+    ).toEqual([join(directory, "alias", "plugin.ts")]);
+  });
+
+  it("finds paths sandboxed commands may not write, from any workspace", async () => {
+    const root = testProjectDirectory();
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    const denyWrite = [join(root, "dotfiles", "plugins"), join(root, "dotfiles", "config.jsonc")];
+    const plugin = join(root, "dotfiles", "plugins", "wait.ts");
+    const targets = (directory: string, paths: string[]) =>
+      protectedTargets({ directory, paths, denyWrite });
+    expect(await targets(join(root, "dotfiles", "plugins"), ["wait.ts"])).toEqual([plugin]);
+    expect(await targets(join(root, "other"), [plugin, "plugins/wait.ts"])).toEqual([plugin]);
+    expect(await targets(join(root, "dotfiles"), ["config.jsonc", "notes.md"])).toEqual([
+      join(root, "dotfiles", "config.jsonc"),
     ]);
   });
 });

@@ -170,7 +170,8 @@ so repeat any of them you want to keep:
 Shell commands cannot write the protected workspace files, but OpenCode's file tools write the
 workspace without asking. A tool call that names `opencode.json(c)`, `.opencode/`, `AGENTS.md`,
 `.envrc`, `.git/hooks` or `.git/config` of the workspace therefore raises a `protected_edit`
-permission request first, with the whole tool input. That covers every tool except the readers
+permission request first, with the whole tool input, and so does one that names a path in
+`sandbox.denyWrite`, in any workspace. That covers every tool except the readers
 (`read`, `grep`, `glob`, `list`, `lsp`), through a `path`, `filePath`, `file_path`, `filename`,
 `target` or `destination` argument or a patch's file headers. A tool that names its file any other
 way is not caught. The request is always reviewed unless an OpenCode rule denies it. The reviewer
@@ -254,11 +255,14 @@ Set them only in configuration you trust: they can widen what is allowed.
 - **`agentTranscript`**, when a subagent requested the operation: that subagent's own history in the
   same form. Its prompts come from the parent agent, so they are shown as `delegated-task` entries,
   which authorize nothing.
+- A message that another session's agent sent with OpenCode's `opencode.session.create` or
+  `opencode.session.prompt` is shown as an `agent-message` entry, which authorizes nothing, though
+  OpenCode stores it as a user message. OpenCode marks it with `sessionOrigin` in its metadata.
 - **`senderMessages`**, for a session that another session's agent messaged: up to 3 recent messages
-  the person typed in the sender, each with the assistant text before it, as Codex shows them. The
-  plugin that delivers the message stores this snapshot in the target's metadata (`sessions.sender`)
-  at delivery, and the next delivery replaces it; the sender is not read again. A note beside it
-  says that it is partial and transfers no permission. The delivered message is not a user turn.
+  the person typed in the sender, or in its root session when a subagent sent the message, each with
+  the assistant text before it, as Codex shows them. The plugin stores this snapshot in the target's
+  metadata (`sessions.sender`) at delivery, and the next delivery replaces it; the sender is not read
+  again. A note beside it says that it is partial and transfers no permission.
 
 Each transcript follows Codex's limits for a synchronous review, with a token counted as four
 characters. User turns are kept first, newest first, within 80,000 characters. Assistant text

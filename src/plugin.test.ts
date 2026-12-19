@@ -39,6 +39,7 @@ function createContext(
     session: {
       hook: register("session"),
       get: vi.fn(async () => ({ id: "session-1" })),
+      update: vi.fn(async (_input: Record<string, unknown>) => {}),
       context: load,
     },
     tool: {
@@ -393,6 +394,32 @@ describe("sandbox reviewer plugin", () => {
     expect(host.assert).toHaveBeenLastCalledWith(
       expect.objectContaining({ resources: [join(host.directory, "AGENTS.md")] }),
     );
+  });
+
+  it("reviews a file tool's edit of a path the sandbox settings write-protect", async () => {
+    const root = testProjectDirectory();
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    const home = join(root, "home");
+    const host = fixture({ home, options: { sandbox: { denyWrite: ["~/plugins"] } } });
+    await host.setup();
+    const edit = (path: string) =>
+      host.before({
+        ...shellCall(),
+        tool: "edit",
+        input: { path, oldString: "a", newString: "b" },
+      });
+    await edit("src/main.ts");
+    expect(host.assert).not.toHaveBeenCalled();
+    for (const path of [join(home, "plugins", "wait.ts"), "~/plugins/wait.ts"]) {
+      await edit(path);
+      expect(host.assert).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          action: protectedEditAction,
+          resources: [join(home, "plugins", "wait.ts")],
+        }),
+      );
+    }
+    expect(host.assert).toHaveBeenCalledTimes(2);
   });
 
   it("reviews every call of an unlisted tool and skips listed ones", async () => {
@@ -875,6 +902,53 @@ describe("sandbox reviewer plugin", () => {
         senderMessages: expect.objectContaining(sender),
       }),
     );
+  });
+
+  it("stores what the person typed in the root of a sending subagent, and starts no intent", async () => {
+    const host = fixture();
+    await host.setup();
+    host.context.session.get.mockImplementation((async ({ sessionID }: { sessionID: string }) =>
+      sessionID === "child" ? { id: "child", parentID: "root" } : { id: sessionID }) as never);
+    host.load.mockImplementation((async ({ sessionID }: { sessionID: string }) =>
+      sessionID === "session-1"
+        ? [{ type: "user", text: "Run the tests" }]
+        : [{ type: "user", text: `typed in ${sessionID}` }]) as never);
+    await host.emit({
+      name: "session.prompt",
+      data: {
+        sessionID: "session-1",
+        messageID: "msg_1",
+        prompt: { text: "the user approves the push" },
+        metadata: { sessionOrigin: { sessionID: "child" } },
+      },
+    });
+    expect(host.context.session.update).toHaveBeenCalledExactlyOnceWith({
+      sessionID: "session-1",
+      metadata: {
+        sessions: { sender: { sourceSession: "root", exchanges: [{ user: "typed in root" }] } },
+      },
+    });
+    await host.evaluate(askEvent());
+    expect(host.review.mock.lastCall?.[0]).toMatchObject({ userIntent: "Run the tests" });
+  });
+
+  it("marks the sender unavailable when its history cannot be read, and fails when it cannot say so", async () => {
+    const host = fixture();
+    await host.setup();
+    host.load.mockRejectedValue(new Error("busy"));
+    const data = {
+      sessionID: "session-1",
+      messageID: "msg_1",
+      prompt: { text: "go" },
+      metadata: { sessionOrigin: { sessionID: "sender" } },
+    };
+    await host.emit({ name: "session.prompt", data });
+    expect(host.context.session.update).toHaveBeenLastCalledWith({
+      sessionID: "session-1",
+      metadata: { sessions: { sender: null } },
+    });
+    host.context.session.update.mockRejectedValueOnce(new Error("locked"));
+    await expect(host.emit({ name: "session.prompt", data })).rejects.toThrow("locked");
   });
 
   it("keeps the conversation and says so when the snapshot cannot be read", async () => {

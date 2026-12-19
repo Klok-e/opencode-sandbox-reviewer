@@ -18,7 +18,12 @@ import { createReviewCounter } from "./review-counter.js";
 import { type ReviewRequest, sanitizeReason } from "./reviewer.js";
 import { type ReviewCounts, ReviewCountsRpc } from "./rpc.js";
 import { expandPath, type SandboxDriver } from "./sandbox.js";
-import { senderMessagesOf, unavailableSenderMessages } from "./sender-messages.js";
+import {
+  senderMessagesOf,
+  senderSnapshot,
+  unavailableSenderMessages,
+  withSender,
+} from "./sender-messages.js";
 import {
   createIntentTracker,
   createRootSessionResolver,
@@ -31,6 +36,7 @@ import {
   HISTORY_TIMEOUT_MS,
   type LivePrompt,
   readTranscript,
+  sessionOrigin,
   transcriptFromMessages,
 } from "./transcript.js";
 
@@ -61,7 +67,7 @@ function rejectedAskMessage(input: { action: string; reason: string }): string {
     return `${message} The command can still run in the sandbox, without unsandboxed.`;
   }
   if (input.action === protectedEditAction) {
-    return `${message} The file configures the agent's permissions or what runs automatically; ask the user to make or authorize this change.`;
+    return `${message} The file configures the agent's permissions or what runs automatically, or is write-protected in the sandbox settings; ask the user to make or authorize this change.`;
   }
   return message;
 }
@@ -273,6 +279,9 @@ export function createPlugin(
         gpu: configuration.sandbox.gpu || project.sandbox.gpu,
         kfd: configuration.sandbox.kfd || project.sandbox.kfd,
       };
+      const denyWrite = sandboxConfiguration.denyWrite.map((path) =>
+        expandPath({ path, home, directory }),
+      );
       const reviewer = dependencies.createReviewer({
         configuration:
           project.instructions === undefined
@@ -346,6 +355,30 @@ export function createPlugin(
         parentIdentifier(await context.session.get({ sessionID })),
       );
       const tracker = createIntentTracker({ rootSession });
+      /**
+       * Stores what the person recently typed in the session an agent's message
+       * came from. A subagent's prompts are its parent agent's, so its root is
+       * read instead. A failed read is stored as one, so an earlier sender's
+       * snapshot never stands for this message; a failed write fails the delivery.
+       */
+      const storeSender = async (input: { sessionID: string; origin: string | undefined }) => {
+        const root = input.origin === undefined ? undefined : await rootSession(input.origin);
+        const sender =
+          root === undefined
+            ? undefined
+            : await withTimeout({
+                promise: context.session.context({ sessionID: root }),
+                ms: HISTORY_TIMEOUT_MS,
+                message: "Sender history timed out.",
+              })
+                .then((messages) => senderSnapshot({ sessionID: root, messages }))
+                .catch(() => undefined);
+        const session = await context.session.get({ sessionID: input.sessionID });
+        await context.session.update({
+          sessionID: input.sessionID,
+          metadata: withSender({ session, sender }),
+        } as Parameters<typeof context.session.update>[0]);
+      };
       await reviewCounts.register(context);
       // The requesting session is counted at once; its root once the lookup
       // succeeds, which a slow or failing session store can delay.
@@ -367,8 +400,14 @@ export function createPlugin(
         }
       };
 
-      await context.session.hook("prompt", (event) => {
+      await context.session.hook("prompt", async (event) => {
         if (event.metadata?.synthetic || event.metadata?.ignored) return;
+        const origin = sessionOrigin(event.metadata);
+        if (origin !== undefined) {
+          // Written by an agent, so it is no intent of the person's.
+          await storeSender({ sessionID: event.sessionID, origin: origin.sessionID });
+          return;
+        }
         intents.set(event.sessionID, { id: event.messageID, text: event.prompt.text });
         tracker.prompted(event.sessionID);
       });
@@ -511,7 +550,14 @@ export function createPlugin(
           // Other tools, MCP tools among them, do not ask by default, so each
           // call is reviewed unless the user listed it.
           const paths = writtenPaths({ tool: event.tool, input: event.input });
-          const targets = paths.length === 0 ? [] : await protectedTargets({ directory, paths });
+          const targets =
+            paths.length === 0
+              ? []
+              : await protectedTargets({
+                  directory,
+                  paths: paths.map((path) => expandPath({ path, home, directory })),
+                  denyWrite,
+                });
           const external = await needsToolReview(event.tool);
           if (targets.length === 0 && !external) return;
           await context.permission.assert({

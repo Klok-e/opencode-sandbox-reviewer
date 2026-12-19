@@ -4,7 +4,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { protectedWorkspacePaths, within } from "./sandbox.js";
 import { isRecord } from "./shared.js";
 
-/** The permission action a file-tool edit of a protected workspace path asks for. */
+/** The permission action a file-tool edit of a protected path asks for. */
 export const protectedEditAction = "protected_edit";
 
 const pathKeys = ["path", "filePath", "file_path", "filename", "target", "destination"];
@@ -113,20 +113,22 @@ function nonEmpty(value: unknown): value is string {
 }
 
 /**
- * The paths among `paths` that are, or are inside, a protected workspace path.
+ * The paths among `paths` that are, or are inside, a protected workspace path
+ * or one of `denyWrite`, the absolute paths sandboxed commands may not write.
  * Relative paths resolve against the workspace. A symlink is followed as far as
  * the path exists, so a link elsewhere into `.opencode/` is caught too.
  */
 export async function protectedTargets(input: {
   directory: string;
   paths: readonly string[];
+  denyWrite: readonly string[];
 }): Promise<string[]> {
   const roots = (
     await Promise.all(
-      protectedWorkspacePaths.map(async (path) => {
-        const root = join(input.directory, path);
-        return [root, await realOrSelf(root)];
-      }),
+      [
+        ...protectedWorkspacePaths.map((path) => join(input.directory, path)),
+        ...input.denyWrite,
+      ].map(async (root) => [root, await realOrSelf(root)]),
     )
   ).flat();
   const hits: string[] = [];
