@@ -10,10 +10,10 @@ export type PluginConfiguration = {
   nonexistentPath: "review" | "deny";
   auditLog: { enabled: boolean; includeCommand: boolean; path?: string };
   reviewer: {
-    /** A Codex model name; Codex's own default when unset. */
-    model?: string;
-    /** The installed `@openai/codex-sdk` directory, used instead of the plugin's own copy. */
-    sdkPath?: string;
+    /** The OpenCode model reviews run on. */
+    model: ReviewerModel;
+    /** The reasoning effort requested for every reviewer step. */
+    reasoningEffort: ReasoningEffort;
     /** Prompts longer than this, in UTF-8 bytes, fail unsent. */
     maxInputBytes: number;
     timeoutMs: number;
@@ -53,9 +53,31 @@ export type PluginConfiguration = {
   unreviewedTools: string[];
 };
 
+/** An OpenCode model reference, `provider/model` with an optional `#variant`. */
+type ReviewerModel = { providerID: string; id: string; variant?: string };
+
+const reasoningEfforts = ["none", "minimal", "low", "medium", "high", "xhigh"] as const;
+type ReasoningEffort = (typeof reasoningEfforts)[number];
+
 /**
- * Keeps one review to a bounded cost and leaves Codex room to read files
- * before its context fills.
+ * Codex's own automatic approval review model. OpenAI's ChatGPT sign-in serves
+ * it but leaves it out of the account's model list, so the plugin enables it.
+ */
+const defaultReviewerModel = "openai/codex-auto-review";
+
+/** `provider/model#variant`; the model ID may hold further slashes. */
+const modelReferencePattern = /^([^/#\s]+)\/([^#\s]+)(?:#([^#\s]+))?$/;
+
+function parseModelReference(input: string): ReviewerModel | undefined {
+  const match = modelReferencePattern.exec(input);
+  if (match === null) return undefined;
+  const [, providerID = "", id = "", variant] = match;
+  return { providerID, id, ...(variant === undefined ? {} : { variant }) };
+}
+
+/**
+ * Keeps one review to a bounded cost and leaves the reviewer room to read
+ * files before its context fills.
  */
 const defaultMaxInputBytes = 512_000;
 
@@ -69,8 +91,7 @@ const maxInstructionsCharsCeiling = 200_000;
 
 /**
  * The review policy used when neither the plugin options nor a trusted
- * project set `reviewer.instructions`. Either one replaces it whole, as a
- * Codex auto-review policy replaces the bundled one.
+ * project set `reviewer.instructions`. Either one replaces it whole.
  */
 export const defaultInstructions: readonly string[] = [
   'Computer use: deny computer-use tool calls that act on the desktop (clicks, keys, typing, window control, or code that makes them) unless they are justified. They are justified when a user turn names computer use, desktop control, or operating the screen or a desktop app; when the project\'s docs (such as AGENTS.md, which you may read) direct it for the task; or when the transcript shows the task needs a desktop app that no other tool the agent has can reach. A user turn that asks to use a browser, "my browser", "my local browser" or an existing browser session names a browser, not computer use, even when that session lives in the user\'s own browser: deny, since the agent should use its browser tools or ask the user.',
@@ -128,8 +149,10 @@ const pluginConfigurationSchema = z.strictObject({
   ),
   reviewer: z.optional(
     z.strictObject({
-      model: z.optional(z.string().check(z.minLength(1))),
-      sdkPath: z.optional(z.string().check(z.refine(isAbsolute))),
+      model: z.optional(
+        z.string().check(z.refine((value) => parseModelReference(value) !== undefined)),
+      ),
+      reasoningEffort: z.optional(z.enum(reasoningEfforts)),
       maxInputBytes: z.optional(z.int().check(z.gte(1_000), z.lte(4_000_000))),
       timeoutMs: z.optional(z.number().check(z.gte(1), z.lte(600_000))),
       instructions: z.optional(instructionsSchema),
@@ -209,8 +232,9 @@ function reviewerConfiguration(
   "maxInputBytes" | "instructions" | "maxInstructionsChars"
 > {
   return {
-    ...(reviewer?.model === undefined ? {} : { model: reviewer.model }),
-    ...(reviewer?.sdkPath === undefined ? {} : { sdkPath: reviewer.sdkPath }),
+    // Validated by the schema.
+    model: parseModelReference(reviewer?.model ?? defaultReviewerModel) as ReviewerModel,
+    reasoningEffort: reviewer?.reasoningEffort ?? "medium",
     timeoutMs: reviewer?.timeoutMs ?? 120_000,
     maxConcurrentReviews: reviewer?.maxConcurrentReviews ?? 4,
     maxReviewAttempts: reviewer?.maxReviewAttempts ?? 1,
@@ -239,7 +263,7 @@ function auditConfiguration(
  * Joins the configured instructions into one block. An array is the readable
  * form in JSON, which cannot hold a multi-line string; blank entries are
  * dropped so a list can be commented out line by line. Blank instructions are
- * unset, as Codex ignores a blank policy. Throws, with the reason, for
+ * unset. Throws, with the reason, for
  * instructions over either limit.
  */
 export function joinInstructions({

@@ -19,6 +19,17 @@ function reviewerFailing(times: number) {
 const request = { sessionID: "s", action: "read", resource: {} };
 
 describe("RetryingReviewer", () => {
+  it("does not retry a review whose signal aborted", async () => {
+    const inner = reviewerFailing(5);
+    const reviewer = new RetryingReviewer({ reviewer: inner, maxAttempts: 3 });
+    const controller = new AbortController();
+    controller.abort();
+    await expect(reviewer.review(request, { signal: controller.signal })).rejects.toThrow(
+      "failure 1",
+    );
+    expect(inner.calls).toHaveLength(1);
+  });
+
   it("settles on the first verdict and never retries a success", async () => {
     const inner = reviewerFailing(0);
     const reviewer = new RetryingReviewer({ reviewer: inner, maxAttempts: 3 });

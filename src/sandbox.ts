@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { rmSync } from "node:fs";
+import { realpathSync, rmSync } from "node:fs";
 import {
   lstat,
   mkdir,
@@ -508,8 +508,37 @@ export type SandboxDriver = {
     configuration: PluginConfiguration["sandbox"];
     /** Hosts this command alone may reach, on top of the configured ones. */
     commandDomains: string[];
+    /**
+     * Runs the command with nothing writable but `scratch`, its TMPDIR, and
+     * without secret-looking environment variables, instead of with the
+     * workspace's access. The configured writable paths, devices and
+     * per-command hosts are not used.
+     */
+    readOnly?: { scratch: string };
   }): Promise<WrappedShell>;
 };
+
+/** The paths of a command with the workspace's access. */
+async function workspacePaths(input: {
+  input: { directory: string; configuration: PluginConfiguration["sandbox"] };
+  home: string;
+  root: string;
+}): Promise<SandboxPaths> {
+  const { directory, configuration } = input.input;
+  // A cache that does not exist yet could not be created from inside.
+  await Promise.all(
+    writablePaths({ configuration, directory, home: input.home }).map((path) =>
+      mkdir(path, { recursive: true }).catch(() => undefined),
+    ),
+  );
+  return sandboxPaths({
+    configuration,
+    directory,
+    home: input.home,
+    privatePaths: [input.root],
+    ownedScratch: [harnessScratch()],
+  });
+}
 
 /** An unguessable proxy username: the only thing binding a connection to a per-command list. */
 function networkListID(): string {
@@ -521,10 +550,86 @@ function networkListID(): string {
  * which it leaves to its caller to create. It is in the shared `/tmp`, so one
  * that is a symlink or belongs to another user is refused.
  */
-export async function ensureSandboxTmp(
-  path = process.env.CLAUDE_CODE_TMPDIR || process.env.CLAUDE_TMPDIR || "/tmp/claude",
-): Promise<void> {
+export async function ensureSandboxTmp(path = sandboxTmp()): Promise<void> {
   await ensurePrivateDirectory(path);
+}
+
+function sandboxTmp(): string {
+  return process.env.CLAUDE_CODE_TMPDIR || process.env.CLAUDE_TMPDIR || "/tmp/claude";
+}
+
+/** The paths the sandbox runtime keeps writable for every command, besides stdio. */
+function runtimeWritablePaths(home: string): string[] {
+  return [sandboxTmp(), join(home, ".npm", "_logs"), join(home, ".claude", "debug")];
+}
+
+/**
+ * The paths of a read-only command: only `scratch` is writable. The existing
+ * paths among those the runtime keeps writable are bound read-only.
+ */
+export async function readOnlyPaths(input: {
+  scratch: string;
+  home: string;
+  runtimeWritable?: readonly string[];
+}): Promise<SandboxPaths> {
+  const runtimeWritable = input.runtimeWritable ?? runtimeWritablePaths(input.home);
+  const present = await Promise.all(runtimeWritable.map((path) => exists(path)));
+  return {
+    allowWrite: [input.scratch],
+    denyWrite: runtimeWritable.filter((_path, index) => present[index]),
+    missing: [],
+  };
+}
+
+/**
+ * Where read-only commands' private directories go: the temp directory,
+ * unless it lies in a path the read-only sandbox binds read-only.
+ */
+export function reviewerScratchRoot(input: { temp?: string; home?: string } = {}): string {
+  const temp = canonical(input.temp ?? tmpdir());
+  const covered = runtimeWritablePaths(input.home ?? homedir()).some(
+    (root) => within({ path: temp, root }) || within({ path: temp, root: canonical(root) }),
+  );
+  return covered ? "/tmp" : temp;
+}
+
+/** The path with symlinks resolved as far as it exists. */
+function canonical(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+/** Variable names that look like they hold a credential. */
+const secretVariables = "KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL";
+
+/**
+ * The read-only command's line for the sandbox runtime, a POSIX shell script.
+ * It moves TMPDIR, which the runtime points at its own directory, to
+ * `scratch`, and clears every secret-looking variable, the runtime's own
+ * included, before the command runs. The tools that find them run from the
+ * system directories, whatever PATH holds, and a variable left over stops the
+ * command instead of running it.
+ */
+export function readOnlyCommand(input: { command: string; scratch: string }): string {
+  const secrets = `env | sed -n 's/^\\([A-Za-z_][A-Za-z0-9_]*\\)=.*/\\1/p' | grep -iE '${secretVariables}'`;
+  // Any name, a shell cannot unset one that is no identifier.
+  const left = `env | grep -iqE '^[^=]*(${secretVariables})[^=]*='`;
+  return [
+    `export TMPDIR=${shellQuote(input.scratch)}`,
+    "opencode_sandbox_reviewer_path=$PATH",
+    "PATH=/usr/bin:/bin",
+    `for name in $(${secrets}); do unset "$name" 2>/dev/null; done`,
+    `if ! command -v env >/dev/null || ! command -v sed >/dev/null || ! command -v grep >/dev/null || ${left}; then`,
+    `  echo "opencode-sandbox-reviewer: secret-looking environment variables could not be cleared, so the command was not run." >&2`,
+    "  exit 126",
+    "fi",
+    "PATH=$opencode_sandbox_reviewer_path",
+    "unset opencode_sandbox_reviewer_path",
+    input.command,
+  ].join("\n");
 }
 
 /**
@@ -641,23 +746,19 @@ export function createSandboxDriver(): SandboxDriver {
       // Cleaned from /tmp since startup, every command using it would fail.
       await ensureSandboxTmp();
       const home = homedir();
-      // A cache that does not exist yet could not be created from inside.
-      await Promise.all(
-        writablePaths({ configuration: input.configuration, directory: input.directory, home }).map(
-          (path) => mkdir(path, { recursive: true }).catch(() => undefined),
-        ),
-      );
-      const paths = await sandboxPaths({
-        configuration: input.configuration,
-        directory: input.directory,
-        home,
-        privatePaths: [root],
-        ownedScratch: [harnessScratch()],
-      });
-      const networkID = input.commandDomains.length > 0 ? networkListID() : undefined;
+      const { readOnly } = input;
+      const paths =
+        readOnly === undefined
+          ? await workspacePaths({ input, home, root })
+          : await readOnlyPaths({ scratch: readOnly.scratch, home });
+      const networkID =
+        readOnly === undefined && input.commandDomains.length > 0 ? networkListID() : undefined;
       const { argv } = await SandboxManager.wrapWithSandboxArgv(
-        input.command,
-        input.shell,
+        readOnly === undefined
+          ? input.command
+          : readOnlyCommand({ command: input.command, scratch: readOnly.scratch }),
+        // The read-only line is POSIX shell, whatever shell OpenCode uses.
+        readOnly === undefined ? input.shell : "/bin/sh",
         {
           // Other commands' wrappers hold their network list IDs.
           filesystem: runtimeConfig({ configuration: input.configuration, paths, denyRead: [root] })
@@ -671,7 +772,10 @@ export function createSandboxDriver(): SandboxDriver {
       let directory: string;
       let sandboxed: string[];
       try {
-        const devices = await sandboxDevices({ configuration: input.configuration });
+        const devices =
+          readOnly === undefined
+            ? await sandboxDevices({ configuration: input.configuration })
+            : [];
         sandboxed = withDevices({ argv, devices });
         directory = await mkdtemp(join(root, "call-"));
         if (networkID !== undefined) {

@@ -6,10 +6,10 @@ An [OpenCode](https://opencode.ai/) 2.x plugin with two layers:
    runs inside [`@anthropic-ai/sandbox-runtime`](https://github.com/anthropic-experimental/sandbox-runtime)
    (bubblewrap with a seccomp filter, and network access only through a filtering proxy), the
    engine Claude Code's sandbox uses. Sandboxed commands need no approval.
-2. **A Codex reviewer for everything else.** Every other permission request OpenCode would ask you
-   about, including a request to run a command outside the sandbox, is judged by Codex through the
-   [Codex SDK](https://github.com/openai/codex/tree/main/sdk/typescript). An allowed request runs; a
-   denied one fails with the reviewer's reason, which the agent reads.
+2. **A reviewer for everything else.** Every other permission request OpenCode would ask you about,
+   including a request to run a command outside the sandbox, is judged by a reviewer that runs as a
+   hidden OpenCode session, by default on Codex's own review model through your OpenAI connection.
+   An allowed request runs; a denied one fails with the reviewer's reason, which the agent reads.
 
 The split follows Codex and Claude Code: the operating system enforces the routine case, and a
 model judges only the rare request to leave it.
@@ -19,8 +19,8 @@ model judges only the rare request to leave it.
 - Linux. The plugin refuses to load anywhere else.
 - `bwrap` (bubblewrap), `socat` and `rg` (ripgrep) on `PATH`; the plugin refuses to load when the
   sandbox runtime reports one missing.
-- The `codex` CLI on `PATH`, signed in (`codex login`), and `@openai/codex-sdk` 0.163.0 or newer.
-- OpenCode 2.x.
+- OpenCode 2.x, with a connection to the reviewer's model's provider: for the default
+  `openai/codex-auto-review`, OpenAI connected with a ChatGPT sign-in.
 
 ## Install
 
@@ -32,10 +32,7 @@ model judges only the rare request to leave it.
     {
       "package": "/path/to/opencode-sandbox-reviewer",
       "options": {
-        "reviewer": {
-          "model": "codex-auto-review",
-          "sdkPath": "/path/to/opencode-sandbox-reviewer/node_modules/@openai/codex-sdk",
-        },
+        "reviewer": { "model": "openai/codex-auto-review", "reasoningEffort": "medium" },
       },
     },
   ],
@@ -198,11 +195,30 @@ A listed tool's call that names a protected workspace file is still reviewed as 
 
 ## The reviewer
 
-Codex reviews in its `read-only` sandbox without network access or web search, with
-`approval_policy = "never"`, and may read files anywhere to check what an operation would do. The
-project's `.codex/config.toml`, your Codex MCP servers, plugins, hooks, memories and `notify`
-command are kept out of the review; your other Codex config and `AGENTS.md` instructions load as
-usual.
+Each review runs in a new OpenCode session of the hidden `sandbox-reviewer` agent, in the project's
+directory, on `reviewer.model` (any OpenCode model, `provider/model` or `provider/model#variant`).
+The session is archived as it is created, so it stays out of your session lists, and is deleted
+once its verdict is read, when the review times out, or when a message you send restarts the
+review. On startup the plugin also deletes reviewer sessions a crash or restart left behind, once
+they have been untouched for 20 minutes.
+
+- **Model.** The default, `openai/codex-auto-review`, is the model Codex itself reviews approvals
+  with. OpenAI's ChatGPT sign-in serves it but leaves it out of the account's model list, so
+  OpenCode disables it; the plugin enables the configured model again, which also shows it in your
+  model picker. Its use counts against your ChatGPT plan. If the model is unavailable, every review
+  fails, which denies the request.
+- **Instructions.** The session gets only the reviewer's own instructions, not OpenCode's system
+  prompt, your `AGENTS.md` or other instruction files, skills or other plugins' tools. Every request
+  asks for `reviewer.reasoningEffort` (an OpenAI Responses option; other providers may ignore it).
+- **Tools.** The reviewer has `read`, `grep`, `glob` and `shell`, and may read files anywhere to
+  check what an operation would do. Any other tool call or permission request of its session is
+  denied without a review, and none of it is counted.
+- **Commands.** The reviewer's shell commands run in this plugin's sandbox with nothing writable but
+  a private directory, its `TMPDIR`, which is deleted after the review: not the workspace, the
+  caches or your `allowWrite` paths. They run in the foreground only, cannot ask to leave the
+  sandbox, and start without environment variables whose names contain `KEY`, `SECRET`, `TOKEN`,
+  `PASSWORD`, `PASSWD` or `CREDENTIAL`. Network access is blocked, except for the hosts in your
+  global `sandbox.allowedDomains`, which the sandbox's proxy allows every sandboxed command.
 
 ### Policy
 
@@ -278,8 +294,9 @@ whole prompt would still exceed
 entries other than user turns, then the subagent's, then user turns. Anything left out or cut marks
 the transcript incomplete.
 
-A message you send while a review runs restarts it with that message. History reads time out after
-one second and mark the transcript incomplete.
+A message you send while a review runs restarts it with that message: the running review is
+abandoned and its session deleted. History reads time out after one second and mark the transcript
+incomplete.
 
 ### Credentials
 
@@ -288,11 +305,12 @@ Before a review, every string the reviewer would see is copied with credential v
 `Authorization:`, `--password`-style flags or `*_TOKEN=`-style assignments). Redaction is
 deliberately conservative, so crafted text cannot hide a path, host or command. Add patterns with
 `reviewer.redact.patterns` (up to 50; a match is replaced only when it is itself secret-shaped), or
-turn it off with `reviewer.redact.enabled: false`. Codex can still read credential files itself.
+turn it off with `reviewer.redact.enabled: false`. The reviewer can still read credential files
+itself.
 
 ### Limits and failures
 
-- `reviewer.timeoutMs` (default 120,000) bounds each review; `reviewer.maxReviewAttempts` (1–5,
+- `reviewer.timeoutMs` (default 120,000, at most 600,000) bounds each review; `reviewer.maxReviewAttempts` (1–5,
   default 1) retries a failed one from scratch; `reviewer.maxConcurrentReviews` (1–32, default 4)
   caps reviews in flight, and a review that waits longer than `timeoutMs` for a slot fails.
 - A prompt over `reviewer.maxInputBytes` (default 512,000 UTF-8 bytes) is never sent in part: the
@@ -328,26 +346,26 @@ conversation are never written. The file is opened without following symlinks an
 
 ## Options
 
-| Option                          | Default                              |
-| ------------------------------- | ------------------------------------ |
-| `reviewer.model`                | Codex's own                          |
-| `reviewer.sdkPath`              | the plugin's own `@openai/codex-sdk` |
-| `reviewer.timeoutMs`            | 120,000                              |
-| `reviewer.maxInputBytes`        | 512,000                              |
-| `reviewer.instructions`         | `defaultInstructions`                |
-| `reviewer.maxInstructionsChars` | 4,000                                |
-| `reviewer.maxConcurrentReviews` | 4                                    |
-| `reviewer.maxReviewAttempts`    | 1                                    |
-| `reviewer.redact`               | on, no extra patterns                |
-| `nonexistentPath`               | `"review"`                           |
-| `auditLog`                      | off                                  |
-| `sandbox.allowWrite`            | `[]`                                 |
-| `sandbox.denyWrite`             | `[]`                                 |
-| `sandbox.allowedDomains`        | `[]`                                 |
-| `sandbox.gpu`                   | `false`                              |
-| `sandbox.kfd`                   | `false`                              |
-| `trustedProjects`               | `[]`                                 |
-| `unreviewedTools`               | `[]`                                 |
+| Option                          | Default                    |
+| ------------------------------- | -------------------------- |
+| `reviewer.model`                | `openai/codex-auto-review` |
+| `reviewer.reasoningEffort`      | `"medium"`                 |
+| `reviewer.timeoutMs`            | 120,000                    |
+| `reviewer.maxInputBytes`        | 512,000                    |
+| `reviewer.instructions`         | `defaultInstructions`      |
+| `reviewer.maxInstructionsChars` | 4,000                      |
+| `reviewer.maxConcurrentReviews` | 4                          |
+| `reviewer.maxReviewAttempts`    | 1                          |
+| `reviewer.redact`               | on, no extra patterns      |
+| `nonexistentPath`               | `"review"`                 |
+| `auditLog`                      | off                        |
+| `sandbox.allowWrite`            | `[]`                       |
+| `sandbox.denyWrite`             | `[]`                       |
+| `sandbox.allowedDomains`        | `[]`                       |
+| `sandbox.gpu`                   | `false`                    |
+| `sandbox.kfd`                   | `false`                    |
+| `trustedProjects`               | `[]`                       |
+| `unreviewedTools`               | `[]`                       |
 
 Unknown options are rejected, so a misspelled one fails at startup instead of being ignored.
 

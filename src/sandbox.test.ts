@@ -10,6 +10,9 @@ import {
   ensureSandboxTmp,
   expandPath,
   quarantineCreated,
+  readOnlyCommand,
+  readOnlyPaths,
+  reviewerScratchRoot,
   sandboxDevices,
   sandboxPaths,
   shellQuote,
@@ -308,6 +311,67 @@ describe("withDevices", () => {
     expect(() =>
       withDevices({ argv: ["bwrap", "--dev", "/dev"], devices: ["/dev/dri/renderD128"] }),
     ).toThrow(/sandbox\.gpu/);
+  });
+});
+
+describe("read-only commands", () => {
+  it("make only the scratch directory writable and bind the runtime's own writable paths read-only", async () => {
+    const directory = testDirectory();
+    const present = join(directory, "tmp-claude");
+    await mkdir(present);
+    await expect(
+      readOnlyPaths({
+        scratch: join(directory, "scratch"),
+        home: directory,
+        runtimeWritable: [present, join(directory, "missing")],
+      }),
+    ).resolves.toEqual({
+      allowWrite: [join(directory, "scratch")],
+      denyWrite: [present],
+      missing: [],
+    });
+  });
+
+  it("point TMPDIR at the scratch directory and unset secret-looking variables first", async () => {
+    const line = readOnlyCommand({
+      command: 'echo "$TMPDIR [$API_KEY][$db_password][$PROXY_TOKEN_X][$KEEP]"; env | grep -c PATH',
+      scratch: "/tmp/it's",
+    });
+    const { stdout } = await exec("/bin/sh", ["-c", line], {
+      env: {
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        TMPDIR: "/tmp/claude",
+        API_KEY: "secret",
+        db_password: "secret",
+        PROXY_TOKEN_X: "secret",
+        KEEP: "kept",
+      },
+    });
+    expect(stdout).toBe("/tmp/it's [][][][kept]\n1\n");
+  });
+
+  it("clear secrets with a PATH that hides the tools, and refuse to run when one is left", async () => {
+    const line = readOnlyCommand({ command: 'echo "[$API_KEY][$PATH]"', scratch: "/tmp/s" });
+    const { stdout } = await exec("/bin/sh", ["-c", line], {
+      env: { PATH: "/nonexistent", API_KEY: "secret" },
+    });
+    expect(stdout).toBe("[][/nonexistent]\n");
+    const refused = await exec("/usr/bin/env", ["MY-API-KEY=secret", "/bin/sh", "-c", line], {
+      env: { PATH: "/usr/bin:/bin" },
+    }).catch((error: { code: number; stdout: string; stderr: string }) => error);
+    expect(refused).toMatchObject({ code: 126, stdout: "" });
+    expect(refused.stderr).toContain("could not be cleared");
+  });
+
+  it("keep their scratch directories out of the paths bound read-only", async () => {
+    expect(reviewerScratchRoot({ temp: "/tmp/opencode", home: "/home/u" })).toBe("/tmp/opencode");
+    expect(reviewerScratchRoot({ temp: "/tmp/claude", home: "/home/u" })).toBe("/tmp");
+    expect(reviewerScratchRoot({ temp: "/home/u/.npm/_logs/t", home: "/home/u" })).toBe("/tmp");
+    const directory = testDirectory();
+    const logs = join(directory, ".npm", "_logs");
+    await mkdir(logs, { recursive: true });
+    await symlink(logs, join(directory, "temp"));
+    expect(reviewerScratchRoot({ temp: join(directory, "temp"), home: directory })).toBe("/tmp");
   });
 });
 

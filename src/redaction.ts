@@ -1,5 +1,5 @@
 // cspell:words apikey pousr glpat
-import type { Reviewer, ReviewRequest, ReviewVerdict } from "./reviewer.js";
+import type { Reviewer, ReviewOptions, ReviewRequest, ReviewVerdict } from "./reviewer.js";
 import type { SenderMessages } from "./sender-messages.js";
 import { isRecord } from "./shared.js";
 import { mapQuestionAnswerStrings, type Transcript, type TranscriptEntry } from "./transcript.js";
@@ -153,33 +153,39 @@ export class RedactingReviewer implements Reviewer {
     this.#redactReason = (text) => redactSecrets(this.#redact(text));
   }
 
-  async review(input: ReviewRequest): Promise<ReviewVerdict> {
-    const verdict = await this.#reviewer.review({
-      ...input,
-      resource: redactedCopy({ value: input.resource, redact: this.#redact }),
-      ...(input.userIntent === undefined ? {} : { userIntent: this.#redact(input.userIntent) }),
-      ...(input.senderMessages === undefined
-        ? {}
-        : {
-            senderMessages: redactedCopy({
-              value: input.senderMessages,
-              redact: this.#redact,
-            }) as SenderMessages,
-          }),
-      ...(input.transcript === undefined
-        ? {}
-        : {
-            transcript: redactedTranscript({ transcript: input.transcript, redact: this.#redact }),
-          }),
-      ...(input.agentTranscript === undefined
-        ? {}
-        : {
-            agentTranscript: redactedTranscript({
-              transcript: input.agentTranscript,
-              redact: this.#redact,
+  async review(input: ReviewRequest, options?: ReviewOptions): Promise<ReviewVerdict> {
+    const verdict = await this.#reviewer.review(
+      {
+        ...input,
+        resource: redactedCopy({ value: input.resource, redact: this.#redact }),
+        ...(input.userIntent === undefined ? {} : { userIntent: this.#redact(input.userIntent) }),
+        ...(input.senderMessages === undefined
+          ? {}
+          : {
+              senderMessages: redactedCopy({
+                value: input.senderMessages,
+                redact: this.#redact,
+              }) as SenderMessages,
             }),
-          }),
-    });
+        ...(input.transcript === undefined
+          ? {}
+          : {
+              transcript: redactedTranscript({
+                transcript: input.transcript,
+                redact: this.#redact,
+              }),
+            }),
+        ...(input.agentTranscript === undefined
+          ? {}
+          : {
+              agentTranscript: redactedTranscript({
+                transcript: input.agentTranscript,
+                redact: this.#redact,
+              }),
+            }),
+      },
+      options,
+    );
     // The reason reaches the agent (a tool error) and the audit log; a reviewer
     // that read a credential must not hand it on there.
     return { ...verdict, reason: this.#redactReason(verdict.reason) };

@@ -1,9 +1,10 @@
+import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 
 import type { Plugin } from "@opencode/plugin";
 
-import { parsePluginConfiguration } from "./config.js";
+import { parsePluginConfiguration, type PluginConfiguration } from "./config.js";
 import {
   createToolReviewCheck,
   externalToolAction,
@@ -15,6 +16,16 @@ import { discardsWork, gitStatus, type RunGit } from "./git-status.js";
 import { missingTarget, targetedPaths } from "./path-guard.js";
 import { loadProjectConfiguration, type ProjectConfiguration } from "./project-config.js";
 import { createReviewCounter } from "./review-counter.js";
+import {
+  createReviewerSessions,
+  refusedReviewerCall,
+  reviewerAgentID,
+  reviewerPermission,
+  reviewerPermissions,
+  type ReviewerSession,
+  type ReviewerSessions,
+  shapeReviewerRequest,
+} from "./reviewer-sessions.js";
 import { type ReviewRequest, sanitizeReason } from "./reviewer.js";
 import { type ReviewCounts, ReviewCountsRpc } from "./rpc.js";
 import { expandPath, type SandboxDriver } from "./sandbox.js";
@@ -24,6 +35,11 @@ import {
   unavailableSenderMessages,
   withSender,
 } from "./sender-messages.js";
+import {
+  removeOrphanedReviewerSessions,
+  type ReviewerHost,
+  reviewerSystemPrompt,
+} from "./session-reviewer.js";
 import {
   createIntentTracker,
   createRootSessionResolver,
@@ -171,6 +187,8 @@ type ShellCall = {
   /** The absolute directory the command runs in. */
   cwd: string;
   state: "waiting" | "reviewing" | "approved" | "sandboxed" | "unsandboxed";
+  /** Set for a reviewer session's command, which runs in the read-only sandbox. */
+  reviewer?: ReviewerSession;
   callEnded?: () => Promise<string[]>;
   expiresAt: number;
 };
@@ -242,6 +260,52 @@ export function createSharedReviewCounter() {
   };
 }
 
+/**
+ * Gives a reviewer session's command a unique first line, a no-op, so the
+ * shell hook, which sees only the command and its directory, cannot match it
+ * to another session's identical command and give that one read-only access,
+ * or this one the workspace's.
+ */
+function markedReviewerCommand(command: string): string {
+  return `: opencode-sandbox-reviewer ${randomUUID()}\n${command}`;
+}
+
+/**
+ * Registers the hidden reviewer agent, enables the reviewer's model (OpenAI's
+ * ChatGPT sign-in disables the models its account list leaves out, Codex's
+ * review model among them), and shapes every request of a reviewer session.
+ */
+async function registerReviewer(input: {
+  context: Plugin.Context;
+  configuration: PluginConfiguration;
+  sessions: ReviewerSessions;
+}): Promise<void> {
+  const { context, configuration, sessions } = input;
+  const { model, reasoningEffort } = configuration.reviewer;
+  await context.agent.transform((editor) => {
+    editor.update(reviewerAgentID, (agent) => {
+      agent.description = "Reviews the agents' permission requests for opencode-sandbox-reviewer.";
+      agent.mode = "primary";
+      agent.hidden = true;
+      agent.system = reviewerSystemPrompt;
+      agent.permissions = reviewerPermissions as typeof agent.permissions;
+    });
+  });
+  await context.model.transform((editor) => {
+    editor.update(model.providerID, model.id, (info) => {
+      info.enabled = true;
+    });
+  });
+  await context.session.hook("context", (event) => {
+    if (sessions.get(event.sessionID) === undefined) return;
+    shapeReviewerRequest({
+      event: event as unknown as Parameters<typeof shapeReviewerRequest>[0]["event"],
+      system: reviewerSystemPrompt,
+      reasoningEffort,
+    });
+  });
+}
+
 /** When a failed root lookup is tried again, so the root still gets the count. */
 const rootRetryDelaysMs = [5_000, 30_000, 120_000];
 
@@ -251,9 +315,11 @@ export function createPlugin(
     runGit?: RunGit;
     home?: string;
     reviewCounts?: SharedReviewCounter;
+    reviewerSessions?: ReviewerSessions;
   },
 ): Plugin.Plugin {
   const reviewCounts = dependencies.reviewCounts ?? createSharedReviewCounter();
+  const reviewerSessions = dependencies.reviewerSessions ?? createReviewerSessions();
   return {
     id: pluginID,
     setup: async (context) => {
@@ -282,6 +348,7 @@ export function createPlugin(
       const denyWrite = sandboxConfiguration.denyWrite.map((path) =>
         expandPath({ path, home, directory }),
       );
+      const host = context.session as unknown as ReviewerHost;
       const reviewer = dependencies.createReviewer({
         configuration:
           project.instructions === undefined
@@ -291,7 +358,17 @@ export function createPlugin(
                 reviewer: { ...configuration.reviewer, instructions: project.instructions },
               },
         directory,
+        host,
+        sessions: reviewerSessions,
       });
+      await registerReviewer({ context, configuration, sessions: reviewerSessions });
+      void removeOrphanedReviewerSessions({ host, directory, sessions: reviewerSessions }).catch(
+        (error: unknown) => {
+          process.stderr.write(
+            `${pluginID}: leftover reviewer sessions were not removed: ${error instanceof Error ? error.message : String(error)}\n`,
+          );
+        },
+      );
 
       const intents = new Map<string, LivePrompt>();
       /** `delegated`: a subagent's history, whose prompts come from the parent agent. */
@@ -402,6 +479,7 @@ export function createPlugin(
 
       await context.session.hook("prompt", async (event) => {
         if (event.metadata?.synthetic || event.metadata?.ignored) return;
+        if (reviewerSessions.get(event.sessionID) !== undefined) return;
         const origin = sessionOrigin(event.metadata);
         if (origin !== undefined) {
           // Written by an agent, so it is no intent of the person's.
@@ -469,6 +547,7 @@ export function createPlugin(
         const { result: outcome } = await tracker.review(ask.sessionID, async (intent) =>
           reviewAsk({
             reviewer,
+            options: { signal: intent.signal },
             request: {
               sessionID: ask.sessionID,
               action: ask.action,
@@ -499,6 +578,19 @@ export function createPlugin(
       });
 
       await context.permission.hook("evaluate", async (event) => {
+        // The reviewer's own requests are never reviewed: it reads, and runs
+        // commands in its read-only sandbox, and nothing else.
+        if (reviewerSessions.get(event.sessionID) !== undefined) {
+          Object.assign(
+            event,
+            reviewerPermission({
+              action: event.action,
+              sandboxed:
+                callOf(event)?.reviewer !== undefined && callOf(event)?.state === "sandboxed",
+            }),
+          );
+          return;
+        }
         // A request to leave the sandbox, or to edit a protected file, is
         // always reviewed unless a rule denies it.
         if (alwaysReviewed.has(event.action)) {
@@ -543,6 +635,23 @@ export function createPlugin(
         const now = Date.now();
         for (const [key, call] of calls) {
           if (now >= call.expiresAt) calls.delete(key);
+        }
+        const reviewing = reviewerSessions.get(event.sessionID);
+        if (reviewing !== undefined) {
+          const refusal = refusedReviewerCall({ tool: event.tool, input: event.input });
+          if (refusal !== undefined) throw new Error(refusal);
+          if (event.tool !== "shell") return;
+          const input = event.input as { command: string; workdir?: unknown };
+          const marked = markedReviewerCommand(input.command);
+          event.input = { ...input, command: marked } as typeof event.input;
+          calls.set(callKey(event), {
+            command: marked,
+            cwd: resolve(directory, typeof input.workdir === "string" ? input.workdir : ""),
+            state: "waiting",
+            reviewer: reviewing,
+            expiresAt: now + callLifetimeMs,
+          });
+          return;
         }
         if (event.tool !== "shell") {
           // File tools write the workspace without asking, and a protected
@@ -630,6 +739,7 @@ export function createPlugin(
           directory,
           configuration: sandboxConfiguration,
           commandDomains: project.sandbox.allowedDomains,
+          ...(call.reviewer === undefined ? {} : { readOnly: { scratch: call.reviewer.scratch } }),
         });
         event.shell = wrapped.shell;
         call.callEnded = wrapped.callEnded;

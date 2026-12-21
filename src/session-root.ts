@@ -86,6 +86,8 @@ type ReviewIntent = {
   root: string | undefined;
   /** True once the person prompted the intent's session after the review began. */
   changed(): boolean;
+  /** Aborted once `changed()` turns true while the review runs. */
+  signal: AbortSignal;
 };
 
 /**
@@ -113,25 +115,49 @@ export function createIntentTracker(input: {
 } {
   let sequence = 0;
   const latestPrompt = new Map<string, number>();
-  const begin = async (sessionID: string): Promise<ReviewIntent> => {
+  /** Reviews in progress, by the session whose prompts make them stale. */
+  const running = new Map<AbortController, string>();
+  const begin = async (sessionID: string): Promise<ReviewIntent & { end(): void }> => {
     const start = sequence;
+    const controller = new AbortController();
     const root = await input.rootSession(sessionID);
     // Unknown root: only the session's own prompts restart the review (a
     // prompt in the unknown root cannot be matched).
     const intentSession = root ?? sessionID;
-    return { root, changed: () => (latestPrompt.get(intentSession) ?? 0) > start };
+    const changed = () => (latestPrompt.get(intentSession) ?? 0) > start;
+    if (changed()) controller.abort();
+    running.set(controller, intentSession);
+    return {
+      root,
+      changed,
+      signal: controller.signal,
+      end: () => running.delete(controller),
+    };
   };
   return {
     prompted: (sessionID) => {
       sequence += 1;
       latestPrompt.set(sessionID, sequence);
+      for (const [controller, intentSession] of running) {
+        if (intentSession === sessionID) controller.abort();
+      }
     },
-    begin,
+    begin: async (sessionID) => {
+      const { end, ...intent } = await begin(sessionID);
+      end();
+      return intent;
+    },
     review: async (sessionID, review) => {
       for (;;) {
-        const intent = await begin(sessionID);
-        const result = await review(intent);
-        if (!intent.changed()) return { result, intent };
+        const { end, ...intent } = await begin(sessionID);
+        try {
+          const result = await review(intent);
+          if (!intent.changed()) return { result, intent };
+        } catch (error) {
+          if (!intent.changed()) throw error;
+        } finally {
+          end();
+        }
       }
     },
   };

@@ -17,8 +17,10 @@ describe("plugin entrypoint", () => {
     const directory = process.cwd();
     await definition.setup({
       location: { directory },
-      options: { reviewer: { model: "codex" } },
-      session: { hook },
+      options: { reviewer: { model: "openai/gpt-6-luna" } },
+      session: { hook, list: vi.fn(async () => ({ data: [], cursor: {} })) },
+      agent: { transform: vi.fn() },
+      model: { transform: vi.fn() },
       tool: { hook, transform: vi.fn() },
       permission: { hook },
       shell: { hook },
@@ -27,8 +29,10 @@ describe("plugin entrypoint", () => {
     expect(createReviewer).toHaveBeenCalledWith({
       directory,
       configuration: expect.objectContaining({
-        reviewer: expect.objectContaining({ model: "codex" }),
+        reviewer: expect.objectContaining({ model: { providerID: "openai", id: "gpt-6-luna" } }),
       }),
+      host: expect.objectContaining({ hook }),
+      sessions: expect.objectContaining({ get: expect.any(Function) }),
     });
   });
 });

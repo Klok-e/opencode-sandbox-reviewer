@@ -27,8 +27,13 @@ export type ReviewVerdict = {
   reason: string;
 };
 
+export type ReviewOptions = {
+  /** Aborted when the review's answer would no longer be used. */
+  signal?: AbortSignal;
+};
+
 export type Reviewer = {
-  review(input: ReviewRequest): Promise<ReviewVerdict>;
+  review(input: ReviewRequest, options?: ReviewOptions): Promise<ReviewVerdict>;
 };
 
 /**

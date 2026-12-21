@@ -112,6 +112,32 @@ function tracker(roots: Record<string, string | undefined>) {
 }
 
 describe("createIntentTracker", () => {
+  it("aborts a running review on a prompt in its intent's session, then runs it again", async () => {
+    const intents = tracker({ child: "root" });
+    const signals: AbortSignal[] = [];
+    const { result } = await intents.review("child", async (intent) => {
+      signals.push(intent.signal);
+      if (signals.length === 1) {
+        intents.prompted("other");
+        expect(intent.signal.aborted).toBe(false);
+        intents.prompted("root");
+        expect(intent.signal.aborted).toBe(true);
+        throw new Error("abandoned");
+      }
+      return "fresh";
+    });
+    expect(result).toBe("fresh");
+    expect(signals.map((signal) => signal.aborted)).toEqual([true, false]);
+  });
+
+  it("rethrows a review's failure when no prompt made it stale", async () => {
+    await expect(
+      tracker({}).review("root", async () => {
+        throw new Error("broken");
+      }),
+    ).rejects.toThrow("broken");
+  });
+
   it("tells a child session's review its root session", async () => {
     expect((await tracker({ child: "root" }).begin("child")).root).toBe("root");
   });

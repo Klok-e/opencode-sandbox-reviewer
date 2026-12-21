@@ -10,6 +10,8 @@ describe("parsePluginConfiguration", () => {
       nonexistentPath: "review",
       auditLog: { enabled: false, includeCommand: false },
       reviewer: {
+        model: { providerID: "openai", id: "codex-auto-review" },
+        reasoningEffort: "medium",
         maxInputBytes: 512_000,
         instructions: defaultInstructions.join("\n"),
         maxInstructionsChars: 4_000,
@@ -26,13 +28,12 @@ describe("parsePluginConfiguration", () => {
 
   it("reads all sections from flat options and joins non-blank instructions", () => {
     const path = join(process.cwd(), "audit.jsonl");
-    const sdkPath = join(process.cwd(), "sdk");
     const options = {
       nonexistentPath: "deny",
       auditLog: { enabled: true, includeCommand: true, path },
       reviewer: {
-        model: "codex",
-        sdkPath,
+        model: "openrouter/anthropic/claude-sonnet-5.5#high",
+        reasoningEffort: "low",
         maxInputBytes: 4_000_000,
         timeoutMs: 600_000,
         instructions: [" Check tests. ", "", "  Check docs.  "],
@@ -54,8 +55,8 @@ describe("parsePluginConfiguration", () => {
     expect(parsePluginConfiguration({ options })).toEqual({
       ...options,
       reviewer: {
-        model: "codex",
-        sdkPath,
+        model: { providerID: "openrouter", id: "anthropic/claude-sonnet-5.5", variant: "high" },
+        reasoningEffort: "low",
         maxInputBytes: 4_000_000,
         timeoutMs: 600_000,
         instructions: "Check tests.\nCheck docs.",
@@ -72,8 +73,11 @@ describe("parsePluginConfiguration", () => {
     ["auditLog.enabled", { auditLog: { enabled: 1 } }],
     ["auditLog.includeCommand", { auditLog: { includeCommand: "yes" } }],
     ["auditLog.path", { auditLog: { path: "relative.jsonl" } }],
-    ["model", { reviewer: { model: "" } }],
-    ["sdkPath", { reviewer: { sdkPath: "relative" } }],
+    ...["", "codex-auto-review", "openai/", "/codex", "openai/a#", "openai/a b"].map<
+      [string, unknown]
+    >((model) => ["model", { reviewer: { model } }]),
+    ["reasoningEffort", { reviewer: { reasoningEffort: "maximum" } }],
+    ["sdkPath", { reviewer: { sdkPath: "/opt/codex-sdk" } }],
     ...[999, 4_000_001, 1_000.5].map<[string, unknown]>((maxInputBytes) => [
       "maxInputBytes",
       { reviewer: { maxInputBytes } },

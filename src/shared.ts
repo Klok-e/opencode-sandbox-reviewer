@@ -1,11 +1,16 @@
 import type { PluginConfiguration } from "./config.js";
-import type { Reviewer, ReviewRequest, ReviewVerdict } from "./reviewer.js";
+import type { ReviewerSessions } from "./reviewer-sessions.js";
+import type { Reviewer, ReviewOptions, ReviewRequest, ReviewVerdict } from "./reviewer.js";
+import type { ReviewerHost } from "./session-reviewer.js";
 
 export type PluginDependencies = {
   createReviewer(input: {
     configuration: PluginConfiguration;
     /** The project directory OpenCode loaded the plugin for. */
     directory: string;
+    /** OpenCode's session API, which runs the reviewer's sessions. */
+    host: ReviewerHost;
+    sessions: ReviewerSessions;
   }): Reviewer;
 };
 
@@ -19,9 +24,10 @@ export type AskOutcome =
 export async function reviewAsk(input: {
   reviewer: Pick<Reviewer, "review">;
   request: ReviewRequest;
+  options?: ReviewOptions;
 }): Promise<AskOutcome> {
   try {
-    const verdict = await input.reviewer.review(input.request);
+    const verdict = await input.reviewer.review(input.request, input.options);
     return { kind: verdict.verdict, verdict };
   } catch (error) {
     return { kind: "failed", error };

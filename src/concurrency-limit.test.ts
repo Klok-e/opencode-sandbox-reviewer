@@ -31,6 +31,31 @@ async function settle(): Promise<void> {
 }
 
 describe("ConcurrencyLimitedReviewer", () => {
+  it("stops a queued review whose signal aborts and gives its turn to the next", async () => {
+    const inner = gatedReviewer();
+    const reviewer = new ConcurrencyLimitedReviewer({
+      reviewer: inner,
+      maxConcurrent: 1,
+      waitMs: 10_000,
+    });
+    const first = reviewer.review({ ...request, sessionID: "first" });
+    const controller = new AbortController();
+    const stale = reviewer.review(
+      { ...request, sessionID: "stale" },
+      { signal: controller.signal },
+    );
+    const next = reviewer.review({ ...request, sessionID: "next" });
+    await settle();
+    controller.abort();
+    await expect(stale).rejects.toThrow("abandoned");
+    inner.pending.shift()?.();
+    await first;
+    await settle();
+    expect(inner.started).toEqual(["first", "next"]);
+    inner.pending.shift()?.();
+    await next;
+  });
+
   it("runs at most maxConcurrent reviews and starts waiting ones in order", async () => {
     const inner = gatedReviewer();
     const reviewer = new ConcurrencyLimitedReviewer({

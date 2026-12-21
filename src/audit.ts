@@ -4,7 +4,7 @@ import { dirname } from "node:path";
 
 import type { PluginConfiguration } from "./config.js";
 import { redactSecrets } from "./redaction.js";
-import type { Reviewer, ReviewRequest, ReviewVerdict } from "./reviewer.js";
+import type { Reviewer, ReviewOptions, ReviewRequest, ReviewVerdict } from "./reviewer.js";
 import { isRecord } from "./shared.js";
 
 export const MAX_COMMAND_INPUT_BYTES = 65_536;
@@ -82,13 +82,13 @@ export class AuditingReviewer implements Reviewer {
     this.#logger = input.logger;
   }
 
-  async review(input: ReviewRequest): Promise<ReviewVerdict> {
-    if (!this.#configuration.auditLog.enabled) return this.#reviewer.review(input);
+  async review(input: ReviewRequest, options?: ReviewOptions): Promise<ReviewVerdict> {
+    if (!this.#configuration.auditLog.enabled) return this.#reviewer.review(input, options);
     const start = performance.now();
     let decision: ReviewVerdict | undefined;
     let errorCategory: AuditLogEntry["errorCategory"] = null;
     try {
-      decision = await this.#reviewer.review(input);
+      decision = await this.#reviewer.review(input, options);
       return decision;
     } catch (error) {
       // Do not persist error text or cause chains, which can contain credentials.

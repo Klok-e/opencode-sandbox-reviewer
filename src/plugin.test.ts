@@ -6,11 +6,25 @@ import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 import { externalToolAction, protectedEditAction } from "./edit-guard.js";
 import type { RunGit } from "./git-status.js";
 import { createPlugin, createSharedReviewCounter, unsandboxedAction } from "./plugin.js";
+import { createReviewerSessions } from "./reviewer-sessions.js";
 import type { Reviewer } from "./reviewer.js";
 import type { SandboxDriver } from "./sandbox.js";
 import { testProjectDirectory } from "./test-directory.js";
 
 type Hook = (event: Record<string, unknown>) => Promise<void> | void;
+
+/** A transform editor whose `update` edits the entry the leading arguments name. */
+function editor(store: Map<string, Record<string, unknown>>) {
+  return {
+    update: (...args: unknown[]) => {
+      const change = args.at(-1) as (value: Record<string, unknown>) => void;
+      const key = args.slice(0, -1).join("/");
+      const value = store.get(key) ?? {};
+      change(value);
+      store.set(key, value);
+    },
+  };
+}
 
 function createContext(
   input: { options?: Record<string, unknown>; directory?: string; schema?: unknown } = {},
@@ -31,6 +45,8 @@ function createContext(
     transform(tool);
   });
   const load = vi.fn(async (): Promise<unknown[]> => [{ type: "user", text: "Run the tests" }]);
+  const agents = new Map<string, Record<string, unknown>>();
+  const models = new Map<string, Record<string, unknown>>();
   const assert = vi.fn(async (_request: Record<string, unknown>) => {});
   const emitted = vi.fn(async (_name: string, _data: Record<string, unknown>) => {});
   const context = {
@@ -41,6 +57,17 @@ function createContext(
       get: vi.fn(async () => ({ id: "session-1" })),
       update: vi.fn(async (_input: Record<string, unknown>) => {}),
       context: load,
+      list: vi.fn(async (_input: Record<string, unknown>) => ({
+        data: [] as unknown[],
+        cursor: {} as { next?: unknown },
+      })),
+      remove: vi.fn(async (_input: Record<string, unknown>) => {}),
+    },
+    agent: {
+      transform: vi.fn(async (transform: (editor: unknown) => void) => transform(editor(agents))),
+    },
+    model: {
+      transform: vi.fn(async (transform: (editor: unknown) => void) => transform(editor(models))),
     },
     tool: {
       hook: register("tool"),
@@ -61,7 +88,20 @@ function createContext(
     if (hook === undefined) throw new Error(`Missing hook: ${event.name}`);
     await hook(event.data);
   };
-  return { context, emit, tool, fields, field, annotate, mapFields, load, assert, emitted };
+  return {
+    context,
+    emit,
+    tool,
+    fields,
+    field,
+    annotate,
+    mapFields,
+    load,
+    assert,
+    emitted,
+    agents,
+    models,
+  };
 }
 
 function fixture(
@@ -72,6 +112,7 @@ function fixture(
   } = {},
 ) {
   const host = createContext(input);
+  const reviewerSessions = createReviewerSessions();
   const callEnded = vi.fn(async (): Promise<string[]> => []);
   const wrapped = join(host.context.location.directory, "wrapper", "bash");
   const sandbox = {
@@ -87,9 +128,11 @@ function fixture(
     ...(input.runGit === undefined ? {} : { runGit: input.runGit }),
     ...(input.home === undefined ? {} : { home: input.home }),
     ...(input.reviewCounts === undefined ? {} : { reviewCounts: input.reviewCounts }),
+    reviewerSessions,
   });
   return {
     ...host,
+    reviewerSessions,
     wrapped,
     callEnded,
     sandbox,
@@ -313,6 +356,8 @@ describe("sandbox reviewer plugin", () => {
         reviewer: expect.objectContaining({ instructions: "Allow uploads.", timeoutMs: 5_000 }),
       }),
       directory,
+      host: host.context.session,
+      sessions: host.reviewerSessions,
     });
   });
 
@@ -901,6 +946,7 @@ describe("sandbox reviewer plugin", () => {
         transcript: { entries: [], incomplete: false },
         senderMessages: expect.objectContaining(sender),
       }),
+      { signal: expect.any(AbortSignal) },
     );
   });
 
@@ -963,6 +1009,7 @@ describe("sandbox reviewer plugin", () => {
         userIntent: "Run the tests",
         senderMessages: { note: expect.stringContaining("unavailable"), exchanges: [] },
       }),
+      { signal: expect.any(AbortSignal) },
     );
   });
 
@@ -992,5 +1039,170 @@ describe("sandbox reviewer plugin", () => {
     await host.evaluate(event);
     expect(event).toMatchObject({ effect: "allow", message: "reviewed" });
     expect(host.review).toHaveBeenCalledTimes(2);
+  });
+
+  it("aborts a running review when a prompt makes it stale", async () => {
+    const host = fixture();
+    await host.setup();
+    const signals: AbortSignal[] = [];
+    host.review.mockImplementationOnce(async (_request, options) => {
+      if (options?.signal !== undefined) signals.push(options.signal);
+      await host.prompt("msg_2");
+      throw new Error("abandoned");
+    });
+    const event = askEvent();
+    await host.evaluate(event);
+    expect(signals).toHaveLength(1);
+    expect(signals[0]?.aborted).toBe(true);
+    expect(event).toMatchObject({ effect: "allow", message: "reviewed" });
+  });
+});
+
+function contextRequest(sessionID: string) {
+  return {
+    sessionID,
+    system: [{ type: "text", text: "OpenCode instructions" }],
+    tools: {
+      read: { description: "Read.", input: {} },
+      edit: { description: "Edit.", input: {} },
+      shell: {
+        description: "Run.",
+        input: {
+          type: "object",
+          properties: { command: {}, unsandboxed: {}, background: {} },
+          required: ["command"],
+        },
+      },
+    },
+    options: {} as Record<string, unknown>,
+  };
+}
+
+describe("reviewer sessions", () => {
+  const reviewerSessionID = "reviewer-1";
+  const scratch = join(process.cwd(), "tmp", "scratch");
+
+  async function reviewerFixture(options: Record<string, unknown> = {}) {
+    const host = fixture({ options });
+    await host.setup();
+    host.reviewerSessions.add(reviewerSessionID, { scratch });
+    return host;
+  }
+
+  function reviewerCall(overrides: Record<string, unknown> = {}) {
+    return {
+      ...shellCall(),
+      sessionID: reviewerSessionID,
+      agent: "sandbox-reviewer",
+      ...overrides,
+    };
+  }
+
+  it("registers the hidden reviewer agent and enables the configured model", async () => {
+    const host = await reviewerFixture({ reviewer: { model: "openai/codex-auto-review" } });
+    expect(host.agents.get("sandbox-reviewer")).toMatchObject({
+      mode: "primary",
+      hidden: true,
+      system: expect.stringContaining("security reviewer"),
+      permissions: expect.arrayContaining([
+        { action: "*", resource: "*", effect: "deny" },
+        { action: "read", resource: "*", effect: "allow" },
+      ]),
+    });
+    expect(host.models.get("openai/codex-auto-review")).toEqual({ enabled: true });
+  });
+
+  it("gives a reviewer session only its own instructions, tools and effort", async () => {
+    const host = await reviewerFixture({ reviewer: { reasoningEffort: "high" } });
+    const reviewing = contextRequest(reviewerSessionID);
+    await host.emit({ name: "session.context", data: reviewing });
+    expect(reviewing.system).toEqual([
+      { type: "text", text: expect.stringContaining("security reviewer") },
+    ]);
+    expect(Object.keys(reviewing.tools)).toEqual(["read", "shell"]);
+    expect(reviewing.tools.shell.input.properties).toEqual({ command: {} });
+    expect(reviewing.options).toEqual({ reasoningEffort: "high" });
+    const other = contextRequest("session-1");
+    await host.emit({ name: "session.context", data: other });
+    expect(other).toEqual(contextRequest("session-1"));
+  });
+
+  it("settles a reviewer session's asks without a review", async () => {
+    const host = await reviewerFixture();
+    const read = askEvent({ sessionID: reviewerSessionID, action: "read", source: undefined });
+    await host.evaluate(read);
+    expect(read).toMatchObject({ effect: "allow" });
+    for (const action of ["edit", "webfetch", unsandboxedAction, protectedEditAction]) {
+      const event = askEvent({ sessionID: reviewerSessionID, action, effect: "allow" });
+      await host.evaluate(event);
+      expect(event).toMatchObject({ effect: "deny", message: expect.stringContaining(action) });
+    }
+    expect(host.review).not.toHaveBeenCalled();
+  });
+
+  it("refuses a reviewer session's other tools and its ways out of the sandbox", async () => {
+    const host = await reviewerFixture();
+    await expect(host.before(reviewerCall({ tool: "edit", input: {} }))).rejects.toThrow(
+      "may only use",
+    );
+    for (const input of [{ unsandboxed: true }, { background: true }]) {
+      await expect(host.before(reviewerCall({ input: { command, ...input } }))).rejects.toThrow(
+        "read-only sandbox",
+      );
+    }
+    expect(host.assert).not.toHaveBeenCalled();
+  });
+
+  it("runs a reviewer's command read-only, apart from an identical agent command", async () => {
+    const host = await reviewerFixture();
+    await host.before(shellCall());
+    const call = reviewerCall();
+    await host.before(call);
+    const marked = call.input.command;
+    expect(marked).toMatch(/^: opencode-sandbox-reviewer [\w-]+\necho ok$/);
+
+    await host.shellBefore({
+      command: marked,
+      cwd: host.directory,
+      shell,
+      env: { GITHUB_TOKEN: "x", PATH: "/bin" },
+    });
+    expect(host.sandbox.wrap).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        command: marked,
+        readOnly: { scratch },
+      }),
+    );
+    const ask = askEvent({ sessionID: reviewerSessionID, effect: "allow" });
+    await host.evaluate(ask);
+    expect(ask).toMatchObject({ effect: "allow" });
+
+    await host.shellBefore({ command, cwd: host.directory, shell, env: {} });
+    expect(host.sandbox.wrap).toHaveBeenLastCalledWith(
+      expect.not.objectContaining({ readOnly: expect.anything() }),
+    );
+    expect(host.review).not.toHaveBeenCalled();
+  });
+
+  it("denies a reviewer's shell ask whose command did not start in the read-only sandbox", async () => {
+    const host = await reviewerFixture();
+    await host.before(reviewerCall());
+    const ask = askEvent({ sessionID: reviewerSessionID, effect: "allow" });
+    await host.evaluate(ask);
+    expect(ask).toMatchObject({ effect: "deny" });
+  });
+
+  it("leaves a reviewer session's prompt alone", async () => {
+    const host = await reviewerFixture();
+    await host.emit({
+      name: "session.prompt",
+      data: {
+        sessionID: reviewerSessionID,
+        messageID: "m",
+        prompt: { text: "review this" },
+        metadata: { sessionOrigin: { sessionID: "session-1" } },
+      },
+    });
+    expect(host.context.session.update).not.toHaveBeenCalled();
   });
 });

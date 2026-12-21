@@ -1,7 +1,7 @@
 {
   "name": "opencode-sandbox-reviewer",
   "version": "0.1.0",
-  "description": "OpenCode plugin that runs agent shell commands in an OS sandbox and has a Codex reviewer judge everything else",
+  "description": "OpenCode plugin that runs agent shell commands in an OS sandbox and has a reviewer session judge everything else",
   "keywords": [
     "opencode",
     "opencode-plugin",
@@ -9,7 +9,6 @@
     "sandbox",
     "permission",
     "auto-approval",
-    "codex",
     "typescript"
   ],
   "homepage": "https://github.com/Klok-e/opencode-sandbox-reviewer#readme",
@@ -71,7 +70,6 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "@openai/codex-sdk": "0.169.0",
     "@opencode/plugin": "2.6.3",
     "@secretlint/secretlint-rule-preset-recommend": "13.1.0",
     "@tsconfig/node22": "22.0.7",
@@ -88,13 +86,9 @@
     "vitest": "5.1.0"
   },
   "peerDependencies": {
-    "@openai/codex-sdk": ">=0.163.0 <1",
     "@opencode/plugin": ">=2.0.0 <3"
   },
   "peerDependenciesMeta": {
-    "@openai/codex-sdk": {
-      "optional": true
-    },
     "@opencode/plugin": {
       "optional": true
     }

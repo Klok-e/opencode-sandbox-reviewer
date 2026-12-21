@@ -1,24 +1,25 @@
 import { AuditingReviewer, createAuditLogger } from "./audit.js";
-import { CodexReviewer } from "./codex-reviewer.js";
 import { ConcurrencyLimitedReviewer } from "./concurrency-limit.js";
 import { createPlugin, createSharedReviewCounter, type SharedReviewCounter } from "./plugin.js";
 import { RedactingReviewer } from "./redaction.js";
 import { RetryingReviewer } from "./retrying-reviewer.js";
+import { createReviewerSessions, type ReviewerSessions } from "./reviewer-sessions.js";
 import type { Reviewer } from "./reviewer.js";
 import { createSandboxDriver } from "./sandbox.js";
+import { SessionReviewer } from "./session-reviewer.js";
 import type { PluginDependencies } from "./shared.js";
 
 /**
- * Codex behind, from the inside out: retries, credential redaction, a cap on
- * reviews in flight, and the audit log.
+ * The reviewer session behind, from the inside out: retries, credential
+ * redaction, a cap on reviews in flight, and the audit log.
  */
 const createReviewer: PluginDependencies["createReviewer"] = (input) => {
   const { reviewer: options, auditLog } = input.configuration;
-  const codex = new CodexReviewer(input);
+  const session = new SessionReviewer(input);
   const retried: Reviewer =
     options.maxReviewAttempts > 1
-      ? new RetryingReviewer({ reviewer: codex, maxAttempts: options.maxReviewAttempts })
-      : codex;
+      ? new RetryingReviewer({ reviewer: session, maxAttempts: options.maxReviewAttempts })
+      : session;
   const redacted = options.redact.enabled
     ? new RedactingReviewer({
         reviewer: retried,
@@ -38,15 +39,22 @@ const createReviewer: PluginDependencies["createReviewer"] = (input) => {
   });
 };
 
-/**
- * The review counter of the whole server process, which may load this module
- * once per project, so a session's counts keep one owner.
- */
-function processReviewCounter(): SharedReviewCounter {
-  const key = Symbol.for("opencode-sandbox-reviewer.review-counter");
-  const holder = globalThis as { [key]?: SharedReviewCounter };
-  holder[key] ??= createSharedReviewCounter();
+/** One value of the whole server process, which may load this module once per project. */
+function processSingleton<T>(input: { name: string; create: () => T }): T {
+  const key = Symbol.for(`opencode-sandbox-reviewer.${input.name}`);
+  const holder = globalThis as { [key]?: T };
+  holder[key] ??= input.create();
   return holder[key];
+}
+
+/** The review counter of the whole process, so a session's counts keep one owner. */
+function processReviewCounter(): SharedReviewCounter {
+  return processSingleton({ name: "review-counter", create: createSharedReviewCounter });
+}
+
+/** The reviewer sessions of the whole process, so every project's instance knows each one. */
+function processReviewerSessions(): ReviewerSessions {
+  return processSingleton({ name: "reviewer-sessions", create: createReviewerSessions });
 }
 
 /**
@@ -61,6 +69,7 @@ export function createSandboxReviewerPlugin(
     createReviewer,
     sandbox: createSandboxDriver(),
     reviewCounts: processReviewCounter(),
+    reviewerSessions: processReviewerSessions(),
     ...input.dependencies,
   });
 }
