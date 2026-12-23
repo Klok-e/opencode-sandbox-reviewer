@@ -19,7 +19,7 @@ export function redactSecrets(text: string): string {
       "[REDACTED_PRIVATE_KEY]",
     )
     .replace(
-      /((?:Authorization|Proxy-Authorization|X-API-Key|X-Auth-Token):?\s*(?:Bearer|Basic|Token|Key)?\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;'"\r\n]+)/gi,
+      /((?:Authorization|Proxy-Authorization|X-API-Key|X-Auth-Token)[:=]\s*(?:Bearer|Basic|Token|Key)?\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;'"\r\n]+)/gi,
       "$1[REDACTED]",
     )
     .replace(/\b(Bearer|Basic|Token)\s+[^\s;'"\r\n]+/gi, "$1 [REDACTED]")

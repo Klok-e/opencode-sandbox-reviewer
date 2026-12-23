@@ -398,6 +398,23 @@ describe("RedactingReviewer", () => {
     }
   });
 
+  it.each([
+    ["it was run without specific authorization.", "it was run without specific authorization."],
+    ["needs authorization from the user", "needs authorization from the user"],
+    ["sends Authorization: opaque1 out", "sends Authorization: [REDACTED] out"],
+    ["sends Authorization: Bearer opaque1 out", "sends Authorization: Bearer [REDACTED] out"],
+    ["sends Authorization Bearer opaque1 out", "sends Authorization Bearer [REDACTED] out"],
+    ["sets authorization=opaque1 there", "sets authorization=[REDACTED] there"],
+    ["sends X-API-Key: opaque1 out", "sends X-API-Key: [REDACTED] out"],
+  ])("redacts a header in the reason, not the word: %s", async (reason, expected) => {
+    const reviewer = new RedactingReviewer({
+      reviewer: { review: vi.fn(async () => ({ verdict: "deny" as const, reason })) },
+      patterns: [],
+    });
+    const verdict = await reviewer.review({ sessionID: "s", action: "read", resource: {} });
+    expect(verdict.reason).toBe(expected);
+  });
+
   it("passes values that are not plain data through unchanged", async () => {
     const inner = recordingReviewer();
     const reviewer = new RedactingReviewer({ reviewer: inner, patterns: [] });
