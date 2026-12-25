@@ -45,14 +45,22 @@ export type ReviewerSession = {
 export type ReviewerSessions = {
   add(sessionID: string, session: ReviewerSession): void;
   get(sessionID: string): ReviewerSession | undefined;
+  /** Whether the session runs a review or ran one, also after its `delete`. */
+  known(sessionID: string): boolean;
   delete(sessionID: string): void;
 };
 
 export function createReviewerSessions(): ReviewerSessions {
   const sessions = new Map<string, ReviewerSession>();
+  // Never pruned: one short ID per review, for the life of the server process.
+  const everAdded = new Set<string>();
   return {
-    add: (sessionID, session) => sessions.set(sessionID, session),
+    add: (sessionID, session) => {
+      everAdded.add(sessionID);
+      sessions.set(sessionID, session);
+    },
     get: (sessionID) => sessions.get(sessionID),
+    known: (sessionID) => everAdded.has(sessionID),
     delete: (sessionID) => sessions.delete(sessionID),
   };
 }

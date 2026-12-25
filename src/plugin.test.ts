@@ -80,6 +80,9 @@ function createContext(
     },
     shell: { hook: register("shell") },
     permission: { hook: register("permission"), assert },
+    experimental: { push: { hook: register("push") } } as {
+      push?: { hook: ReturnType<typeof register> };
+    },
     storage: { get: vi.fn(async () => undefined), set: vi.fn(async () => undefined) },
     rpc: { register: vi.fn(async () => ({ events: { emit: emitted } })) },
   };
@@ -1125,6 +1128,35 @@ describe("reviewer sessions", () => {
     const other = contextRequest("session-1");
     await host.emit({ name: "session.context", data: other });
     expect(other).toEqual(contextRequest("session-1"));
+  });
+
+  it("drops the phone notifications of reviewer sessions only", async () => {
+    const host = await reviewerFixture();
+    const reviewing = { type: "turn", sessionID: reviewerSessionID, skip: false };
+    await host.emit({ name: "push.send", data: reviewing });
+    expect(reviewing.skip).toBe(true);
+    host.reviewerSessions.delete(reviewerSessionID);
+    const removed = { type: "turn", sessionID: reviewerSessionID, skip: false };
+    await host.emit({ name: "push.send", data: removed });
+    expect(removed.skip).toBe(true);
+    const other = { type: "turn", sessionID: "session-1", skip: false };
+    await host.emit({ name: "push.send", data: other });
+    expect(other.skip).toBe(false);
+  });
+
+  it("loads when OpenCode has no push hook or refuses it", async () => {
+    const without = fixture();
+    without.context.experimental = {};
+    await without.setup();
+    expect(without.context.permission.hook).toHaveBeenCalled();
+
+    const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    onTestFinished(() => stderr.mockRestore());
+    const refusing = fixture();
+    refusing.context.experimental.push?.hook.mockRejectedValueOnce(new Error("no such hook"));
+    await refusing.setup();
+    expect(refusing.context.permission.hook).toHaveBeenCalled();
+    expect(stderr).toHaveBeenCalledWith(expect.stringContaining("no such hook"));
   });
 
   it("settles a reviewer session's asks without a review", async () => {

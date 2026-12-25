@@ -199,8 +199,8 @@ Each review runs in a new OpenCode session of the hidden `sandbox-reviewer` agen
 directory, on `reviewer.model` (any OpenCode model, `provider/model` or `provider/model#variant`).
 The session is archived as it is created, so it stays out of your session lists, and is deleted
 once its verdict is read, when the review times out, or when a message you send restarts the
-review. On startup the plugin also deletes reviewer sessions a crash or restart left behind, once
-they have been untouched for 20 minutes.
+review. The plugin drops its phone notifications. On startup the plugin also deletes reviewer
+sessions a crash or restart left behind, once they have been untouched for 20 minutes.
 
 - **Model.** The default, `openai/codex-auto-review`, is the model Codex itself reviews approvals
   with. OpenAI's ChatGPT sign-in serves it but leaves it out of the account's model list, so

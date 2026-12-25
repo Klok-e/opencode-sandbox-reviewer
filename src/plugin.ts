@@ -306,6 +306,30 @@ async function registerReviewer(input: {
   });
 }
 
+/**
+ * Keeps reviewer sessions off the user's phones: OpenCode notifies about every
+ * top-level session that finishes, archived ones too. The push API is
+ * experimental and absent before OpenCode had phone notifications, so a missing
+ * or failed hook leaves the notifications on, never the plugin unloaded.
+ */
+async function silenceReviewerSessions(input: {
+  context: Plugin.Context;
+  sessions: ReviewerSessions;
+}): Promise<void> {
+  const { context, sessions } = input;
+  const experimental: Partial<Plugin.Context["experimental"]> | undefined = context.experimental;
+  try {
+    await experimental?.push?.hook("send", (event) => {
+      // The hook can run after the finished review's session was removed.
+      if (sessions.known(event.sessionID)) event.skip = true;
+    });
+  } catch (error) {
+    process.stderr.write(
+      `${pluginID}: reviews may send phone notifications: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+  }
+}
+
 /** When a failed root lookup is tried again, so the root still gets the count. */
 const rootRetryDelaysMs = [5_000, 30_000, 120_000];
 
@@ -362,6 +386,7 @@ export function createPlugin(
         sessions: reviewerSessions,
       });
       await registerReviewer({ context, configuration, sessions: reviewerSessions });
+      await silenceReviewerSessions({ context, sessions: reviewerSessions });
       void removeOrphanedReviewerSessions({ host, directory, sessions: reviewerSessions }).catch(
         (error: unknown) => {
           process.stderr.write(
