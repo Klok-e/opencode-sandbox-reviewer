@@ -51,6 +51,13 @@ describe("reviewerPrompt", () => {
     expect(prompt).toMatch(/gitStatus with complete true.*nothing uncommitted to lose/);
     expect(prompt).toContain("with complete false, unlisted paths are unknown");
   });
+
+  it("tells the reviewer that OpenCode's own tools are local and a session message needs no authorization", () => {
+    const prompt = reviewerPrompt({ request, check: "c" });
+    expect(prompt).toMatch(/Tools named opencode_\* .*is not sent to an external destination/);
+    expect(prompt).toMatch(/Judge their effect under the other categories/);
+    expect(prompt).toMatch(/message to another session needs no authorization of its own/);
+  });
 });
 
 describe("parseVerdict", () => {

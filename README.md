@@ -193,6 +193,11 @@ matches any run of characters:
 
 A listed tool's call that names a protected workspace file is still reviewed as `protected_edit`.
 
+OpenCode's own `opencode_*` tools (sessions, worktrees, models) are reviewed this way too. The
+reviewer is told that they act on your local OpenCode server, so what they send is not egress, and
+that a message to another session needs no authorization of its own. Their effects are still judged
+under the other categories.
+
 ## The reviewer
 
 Each review runs in a new OpenCode session of the hidden `sandbox-reviewer` agent, in the project's
