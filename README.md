@@ -230,11 +230,14 @@ sessions a crash or restart left behind, once they have been untouched for 20 mi
 The built-in policy allows by default, like Claude Code's auto mode. It denies only these, unless
 you authorized the specific action:
 
-1. Running code fetched from the internet (`curl | bash`).
+1. Running code fetched from the internet (`curl | bash`, a downloaded script or binary). Package
+   managers and runners such as `npx` and `uvx` may fetch and run a package from their standard
+   registry, and fetched data may be piped into a program written in the command itself.
 2. Sending non-public data to an external destination you did not name.
 3. Deploying to production, or changing production systems or data.
 4. Force-pushing, or otherwise rewriting published git history.
-5. Discarding uncommitted work.
+5. Discarding uncommitted work, other than changes the transcript shows the agents made and merges
+   they started.
 6. Deleting files that existed before the session and are not the agent's own work.
 7. Granting permissions or access.
 8. Changing shared infrastructure or secret stores.
