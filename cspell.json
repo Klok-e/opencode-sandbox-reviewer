@@ -95,6 +95,8 @@
     "webfetch",
     "websearch",
     "worktrees",
-    "xhigh"
+    "xhigh",
+    "ripgreprc",
+    "waybar"
   ]
 }

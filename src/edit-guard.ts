@@ -1,7 +1,13 @@
-import { realpath } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 
-import { protectedWorkspacePaths, within } from "./sandbox.js";
+import {
+  expandPath,
+  protectedWorkspacePaths,
+  realOrNearest,
+  type SandboxPaths,
+  within,
+  writeAccess,
+} from "./sandbox.js";
 import { isRecord } from "./shared.js";
 
 /** The permission action a file-tool edit of a protected path asks for. */
@@ -113,41 +119,86 @@ function nonEmpty(value: unknown): value is string {
 }
 
 /**
- * The paths among `paths` that are, or are inside, a protected workspace path
- * or one of `denyWrite`, the absolute paths sandboxed commands may not write.
- * Relative paths resolve against the workspace. A symlink is followed as far as
- * the path exists, so a link elsewhere into `.opencode/` is caught too.
+ * The paths among `paths` that sandboxed commands may not write although a
+ * writable path covers them, or that are in one of `denyWrite`, wherever that
+ * is. A path outside every writable one is left to OpenCode's own rules, unless
+ * a symlink leads there: OpenCode judges the path as written.
+ * Relative paths resolve against the workspace. Symlinks are followed, so a
+ * link elsewhere into `.opencode/` is caught too.
  */
 export async function protectedTargets(input: {
   directory: string;
   paths: readonly string[];
+  sandbox: SandboxPaths;
   denyWrite: readonly string[];
 }): Promise<string[]> {
-  const roots = (
-    await Promise.all(
-      [
-        ...protectedWorkspacePaths.map((path) => join(input.directory, path)),
-        ...input.denyWrite,
-      ].map(async (root) => [root, await realOrSelf(root)]),
-    )
-  ).flat();
-  const hits: string[] = [];
-  for (const path of input.paths) {
-    const lexical = resolve(input.directory, path);
-    const real = await realOrSelf(lexical);
-    if (roots.some((root) => within({ path: lexical, root }) || within({ path: real, root }))) {
-      hits.push(lexical);
-    }
-  }
-  return [...new Set(hits)];
+  // The workspace's own are listed whatever exists yet, so none depends on the lookup.
+  const denied = [
+    ...protectedWorkspacePaths.map((path) => join(input.directory, path)),
+    ...input.denyWrite,
+  ];
+  const deniedReal = await Promise.all(denied.map((path) => realOrNearest(path)));
+  const hits = await Promise.all(
+    input.paths.map(async (path) => {
+      const target = resolve(input.directory, path);
+      const real = await realOrNearest(target);
+      const access = await writeAccess({ path: target, paths: input.sandbox });
+      const hit =
+        [...denied, ...input.sandbox.denyWrite, ...input.sandbox.missing].some((root) =>
+          within({ path: target, root }),
+        ) ||
+        deniedReal.some((root) => within({ path: real, root })) ||
+        access === "protected" ||
+        (access === "outside" && real !== target);
+      return hit ? [target] : [];
+    }),
+  );
+  return [...new Set(hits.flat())];
 }
 
-/** The real path of `path`, or of its nearest existing ancestor with the rest appended. */
-async function realOrSelf(path: string): Promise<string> {
-  try {
-    return await realpath(path);
-  } catch {
-    const parent = dirname(path);
-    return parent === path ? path : join(await realOrSelf(parent), basename(path));
+/**
+ * Whether a permission request is only for editing, or reaching into, paths
+ * that sandboxed commands write without a review. OpenCode names those outside
+ * the project by absolute path, a directory as `<path>/*`; any other form is
+ * not judged here.
+ */
+export async function asksOnlyWritable(input: {
+  action: string;
+  resources: readonly string[];
+  sandbox: () => Promise<SandboxPaths>;
+}): Promise<boolean> {
+  if (input.action !== "edit" && input.action !== "external_directory") return false;
+  const targets = input.resources.map((resource) => resource.replace(/\/\*$/, ""));
+  if (targets.length === 0 || targets.some((path) => !isAbsolute(path) || /[*?]/.test(path))) {
+    return false;
   }
+  const paths = await input.sandbox();
+  const access = await Promise.all(targets.map((path) => writeAccess({ path, paths })));
+  return access.every((value) => value === "writable");
+}
+
+/** The one of `hidden` a `read` or `grep` call would show, a search above it included. */
+export async function hiddenTarget(input: {
+  tool: string;
+  input: unknown;
+  directory: string;
+  home: string;
+  hidden: readonly string[];
+}): Promise<string | undefined> {
+  if ((input.tool !== "read" && input.tool !== "grep") || !isRecord(input.input)) return undefined;
+  const { directory, home } = input;
+  const args = input.input;
+  const given = pathKeys.map((key) => args[key]).filter(nonEmpty);
+  const targets = await Promise.all(
+    (given.length === 0 ? [directory] : given).map((path) =>
+      realOrNearest(expandPath({ path, home, directory })),
+    ),
+  );
+  for (const file of input.hidden) {
+    const real = await realOrNearest(file);
+    const shown = (target: string) =>
+      input.tool === "read" ? target === real : within({ path: real, root: target });
+    if (targets.some(shown)) return file;
+  }
+  return undefined;
 }

@@ -7,21 +7,27 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  readlink,
+  realpath,
   rename,
   rm,
   stat,
   writeFile,
 } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 
 import { SandboxManager, type SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime";
 
 import type { PluginConfiguration } from "./config.js";
+import { repositoryOf } from "./git-worktree.js";
 import { isRecord } from "./shared.js";
 
-/** Package and toolchain caches builds write to, relative to the home directory. */
+/**
+ * Package and toolchain caches builds write to, and the log every `opencode`
+ * command opens at start, relative to the home directory.
+ */
 const defaultWritableCaches = [
   ".cargo",
   ".rustup",
@@ -29,7 +35,14 @@ const defaultWritableCaches = [
   ".npm",
   join(".local", "share", "pnpm"),
   join(".local", "share", "uv"),
+  join(".local", "share", "opencode", "log"),
 ];
+
+/**
+ * What in a git directory makes git run commands. `commondir`, which no main
+ * git directory has, would name another directory to take the rest from.
+ */
+const gitConfiguration = ["hooks", "config", "config.worktree", "commondir"];
 
 /**
  * Workspace files that change what OpenCode, git or the shell run outside the
@@ -42,8 +55,7 @@ export const protectedWorkspacePaths = [
   ".opencode",
   "AGENTS.md",
   ".envrc",
-  join(".git", "hooks"),
-  join(".git", "config"),
+  ...gitConfiguration.map((name) => join(".git", name)),
 ];
 
 /** The same kind of files in the home directory, protected when a writable path covers them. */
@@ -62,6 +74,60 @@ const protectedHomePaths = [
   ".gitconfig",
   ".ssh",
 ];
+
+/**
+ * Shell start-up files, and the file names the sandbox runtime protects by
+ * itself near the server's working directory. A file tool's edit of one is
+ * reviewed wherever a writable path covers it, such as in a dotfiles repository.
+ */
+const reviewedNames = new Set([
+  ".gitconfig",
+  ".gitmodules",
+  ".bashrc",
+  ".bash_profile",
+  ".bash_login",
+  ".zshrc",
+  ".zshenv",
+  ".zprofile",
+  ".zlogin",
+  ".profile",
+  ".ripgreprc",
+  ".mcp.json",
+]);
+
+/** The other paths the sandbox runtime protects by itself near the server's working directory. */
+const runtimeProtectedPaths = [
+  [".git", "hooks"],
+  [".git", "config"],
+  [".vscode"],
+  [".idea"],
+  [".claude", "commands"],
+  [".claude", "agents"],
+];
+
+/** Whether `path` is or lies in one of `runtimeProtectedPaths`, as deep as the runtime looks. */
+function inRuntimeProtectedPath(path: string): boolean {
+  const root = canonical(process.cwd());
+  if (!within({ path, root })) return false;
+  const segments = relative(root, path).toLowerCase().split(sep);
+  return [0, 1].some((at) =>
+    runtimeProtectedPaths.some((names) =>
+      names.every((name, offset) => segments[at + offset] === name),
+    ),
+  );
+}
+
+/**
+ * OpenCode's credential files, which no agent may read: the server's password
+ * lets its holder run commands outside the sandbox without a review.
+ */
+export function hiddenFiles(home: string): string[] {
+  return [
+    join(process.env.XDG_CONFIG_HOME || join(home, ".config"), "opencode", "service.json"),
+    join(process.env.XDG_STATE_HOME || join(home, ".local", "state"), "opencode", "service.json"),
+    join(process.env.XDG_DATA_HOME || join(home, ".local", "share"), "opencode", "auth.json"),
+  ];
+}
 
 /** `~` and `~/…` are the home directory; a relative path is the workspace's. */
 export function expandPath(input: { path: string; home: string; directory: string }): string {
@@ -91,6 +157,10 @@ export type SandboxPaths = {
  * keeps its hooks and config. Only existing protected paths are bound: the
  * sandbox holds a missing one with a `/dev/null` placeholder in the workspace
  * while the command runs, which breaks tools that scan the workspace.
+ *
+ * The workspace's repository is writable as a whole: a linked worktree's shared
+ * git directory, which commits write to, and the repository's other linked
+ * worktrees, each with the same protected files.
  */
 export async function sandboxPaths(input: {
   configuration: PluginConfiguration["sandbox"];
@@ -105,7 +175,7 @@ export async function sandboxPaths(input: {
   const expand = (path: string) => expandPath({ path, home, directory });
   const configuredDeny = configuration.denyWrite.map(expand);
   const writable = writablePaths(input);
-  const allowWrite = [
+  const configured = [
     ...(
       await Promise.all(writable.map(async (path) => ((await exists(path)) ? [path] : [])))
     ).flat(),
@@ -117,17 +187,30 @@ export async function sandboxPaths(input: {
       )
     ).flat(),
   ];
+  const repository = await repositoryPaths({
+    directory,
+    home,
+    writable: configured,
+    deny: configuredDeny,
+  });
+  const allowWrite = [...configured, ...repository.allowWrite];
   const gitDirectory = await isDirectory(join(directory, ".git"));
   const candidates = [
     ...protectedWorkspacePaths
       .filter((path) => gitDirectory || path.split(sep)[0] !== ".git")
       .map((path) => join(directory, path)),
+    ...repository.protect,
     ...protectedHomePaths.map((path) => join(home, path)),
     ...configuredDeny,
     ...(input.privatePaths ?? []),
   ];
+  // The repository's paths are real ones, whatever link the workspace was opened through.
+  const roots = [
+    ...allowWrite,
+    ...(await Promise.all(allowWrite.map((path) => realOrNearest(path)))),
+  ];
   const covered = [
-    ...new Set(candidates.filter((path) => allowWrite.some((root) => within({ path, root })))),
+    ...new Set(candidates.filter((path) => roots.some((root) => within({ path, root })))),
   ];
   const present = await Promise.all(covered.map((path) => linkExists(path)));
   return {
@@ -135,6 +218,129 @@ export async function sandboxPaths(input: {
     denyWrite: covered.filter((_path, index) => present[index]),
     missing: covered.filter((_path, index) => !present[index]),
   };
+}
+
+/**
+ * What the workspace's repository adds to its writable and protected paths.
+ *
+ * A path already inside a writable one, the runtime's own included, is not added
+ * again: a sandboxed command could swap it for a symlink before it is bound. For
+ * the same reason a worktree is considered before those nested in it. A worktree
+ * that holds the home directory is never added.
+ *
+ * The files that say which git directory a worktree uses are protected in the
+ * workspace and in every added worktree, so they cannot be pointed at a
+ * configuration the command wrote.
+ */
+async function repositoryPaths(input: {
+  directory: string;
+  home: string;
+  writable: readonly string[];
+  deny: readonly string[];
+}): Promise<{ allowWrite: string[]; protect: string[] }> {
+  const repository = await repositoryOf(input.directory);
+  if (repository === undefined) return { allowWrite: [], protect: [] };
+  const { common, worktrees } = repository;
+  const [workspace, home, ...roots] = await Promise.all(
+    [
+      input.directory,
+      input.home,
+      ...input.writable,
+      ...runtimeWritablePaths(input.home),
+      harnessScratch(),
+    ].map((path) => realOrNearest(path)),
+  );
+  const deny = await Promise.all(input.deny.map((path) => realOrNearest(path)));
+  const allowWrite: string[] = [];
+  const covered = (path: string) =>
+    [...roots, ...allowWrite].some((root) => within({ path, root }));
+  const add = (path: string) => {
+    const refused =
+      within({ path: home as string, root: path }) || deny.some((root) => within({ path, root }));
+    if (!refused && !covered(path)) allowWrite.push(path);
+  };
+  add(common);
+  const protect = [
+    ...gitConfiguration.map((name) => join(common, name)),
+    ...worktrees.map(({ gitDirectory }) => join(gitDirectory, "config.worktree")),
+  ];
+  const outermostFirst = worktrees.toSorted((a, b) => a.directory.length - b.directory.length);
+  for (const worktree of outermostFirst) {
+    add(worktree.directory);
+    // Opened here, by itself or with the one it is nested in.
+    const added = allowWrite.some((root) => within({ path: worktree.directory, root }));
+    if (!added && worktree.directory !== workspace) continue;
+    protect.push(
+      join(worktree.directory, ".git"),
+      join(worktree.gitDirectory, "commondir"),
+      join(worktree.gitDirectory, "gitdir"),
+    );
+    if (added) {
+      protect.push(
+        ...protectedWorkspacePaths
+          .filter((path) => path.split(sep)[0] !== ".git")
+          .map((path) => join(worktree.directory, path)),
+      );
+    }
+  }
+  return { allowWrite, protect };
+}
+
+/** More links than Linux follows in one path. */
+const maxLinks = 40;
+
+/**
+ * Where writing `path` would land: its real path, or that of its nearest
+ * existing ancestor with the rest appended. A symlink to a missing file counts
+ * as its target, which a write through it creates.
+ */
+export async function realOrNearest(path: string, links = 0): Promise<string> {
+  try {
+    return await realpath(path);
+  } catch {
+    const parent = dirname(path);
+    if (parent === path) return path;
+    const real = join(await realOrNearest(parent, links), basename(path));
+    const target = links < maxLinks ? await readlink(real).catch(() => undefined) : undefined;
+    return target === undefined ? real : realOrNearest(resolve(dirname(real), target), links + 1);
+  }
+}
+
+/**
+ * The paths an agent's sandboxed command could write now, for judging a file
+ * tool's edit by the same rule.
+ */
+export function agentPaths(input: {
+  configuration: PluginConfiguration["sandbox"];
+  directory: string;
+  home: string;
+}): Promise<SandboxPaths> {
+  return sandboxPaths({
+    ...input,
+    privatePaths: [scriptRoot()],
+    ownedScratch: [harnessScratch(), sandboxTmp()],
+  });
+}
+
+/**
+ * What the sandbox says about writing `path`, symlinks followed: `writable`,
+ * `protected` (read-only inside a writable path), or `outside` them all.
+ */
+export async function writeAccess(input: {
+  path: string;
+  paths: SandboxPaths;
+}): Promise<"writable" | "protected" | "outside"> {
+  const real = await realOrNearest(input.path);
+  const covers = async (roots: readonly string[]) =>
+    (await Promise.all(roots.map((root) => realOrNearest(root)))).some((root) =>
+      within({ path: real, root }),
+    );
+  if (!(await covers(input.paths.allowWrite))) return "outside";
+  const locked =
+    reviewedNames.has(basename(real)) ||
+    inRuntimeProtectedPath(real) ||
+    (await covers([...input.paths.denyWrite, ...input.paths.missing]));
+  return locked ? "protected" : "writable";
 }
 
 /** Whether anything, a dangling symlink included, is at `path`. */
@@ -203,6 +409,12 @@ async function exists(path: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+async function existing(paths: readonly string[]): Promise<string[]> {
+  return (
+    await Promise.all(paths.map(async (path) => ((await exists(path)) ? [path] : [])))
+  ).flat();
 }
 
 /** A real directory, not a symlink, owned by this process's user. */
@@ -647,6 +859,11 @@ async function ensurePrivateDirectory(path: string): Promise<void> {
   }
 }
 
+/** Where this process keeps the scripts that start sandboxed commands. */
+function scriptRoot(): string {
+  return join(process.env.XDG_RUNTIME_DIR || tmpdir(), `opencode-sandbox-reviewer-${process.pid}`);
+}
+
 function notStarted(): never {
   throw new Error("The sandbox was not started.");
 }
@@ -674,6 +891,11 @@ async function probe(): Promise<void> {
   } finally {
     SandboxManager.cleanupAfterCommand();
   }
+}
+
+/** What a command may not read: the other commands' scripts and OpenCode's credentials. */
+export async function unreadablePaths(input: { root: string; home: string }): Promise<string[]> {
+  return [input.root, ...(await existing(hiddenFiles(input.home)))];
 }
 
 function runtimeConfig(input: {
@@ -726,10 +948,7 @@ export function createSandboxDriver(): SandboxDriver {
       // from its command, and it holds every command's network list ID, so
       // a second driver (another instance, a reload) must use the same one.
       if (scripts === undefined) {
-        const root = join(
-          process.env.XDG_RUNTIME_DIR || tmpdir(),
-          `opencode-sandbox-reviewer-${process.pid}`,
-        );
+        const root = scriptRoot();
         scripts = ensurePrivateDirectory(root).then(() => root);
         await scripts;
         process.once("exit", () => rmSync(root, { recursive: true, force: true }));
@@ -761,8 +980,11 @@ export function createSandboxDriver(): SandboxDriver {
         readOnly === undefined ? input.shell : "/bin/sh",
         {
           // Other commands' wrappers hold their network list IDs.
-          filesystem: runtimeConfig({ configuration: input.configuration, paths, denyRead: [root] })
-            .filesystem,
+          filesystem: runtimeConfig({
+            configuration: input.configuration,
+            paths,
+            denyRead: await unreadablePaths({ root, home }),
+          }).filesystem,
         },
         undefined,
         input.cwd,

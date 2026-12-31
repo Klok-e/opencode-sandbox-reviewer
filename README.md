@@ -52,13 +52,13 @@ other programs' Unix sockets) and tells the agent to retry once with `unsandboxe
 failure could be the sandbox, rather than investigating or working around it. That trades a few
 more reviews for less time lost on misdiagnosed failures.
 
-| Inside the sandbox | Default                                                                                                                                                                                                                                                   |
-| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Reads              | Everywhere                                                                                                                                                                                                                                                |
-| Writes             | The workspace, `TMPDIR` (`/tmp/claude`), the Claude Code scratch directory `/tmp/claude-<uid>` when it is your own real directory, and the caches that exist of `~/.cargo`, `~/.rustup`, `~/.cache`, `~/.npm`, `~/.local/share/pnpm`, `~/.local/share/uv` |
-| Protected files    | `opencode.json(c)`, `.opencode/`, `AGENTS.md`, `.envrc`, `.git/hooks`, `.git/config`, shell start-up files, plus the runtime's own list (`.vscode/`, `.mcp.json`, `.gitconfig`, …)                                                                        |
-| Network            | None                                                                                                                                                                                                                                                      |
-| Devices            | A minimal `/dev`; with `gpu`, also the GPU render nodes; with `kfd`, also `/dev/kfd`                                                                                                                                                                      |
+| Inside the sandbox | Default                                                                                                                                                                                                                                                                                                                                                                                   |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Reads              | Everywhere, except OpenCode's own credential files                                                                                                                                                                                                                                                                                                                                        |
+| Writes             | The workspace, `TMPDIR` (`/tmp/claude`), the Claude Code scratch directory `/tmp/claude-<uid>` when it is your own real directory, and the caches that exist of `~/.cargo`, `~/.rustup`, `~/.cache`, `~/.npm`, `~/.local/share/pnpm`, `~/.local/share/uv` and `~/.local/share/opencode/log`; in a git checkout, also its shared git directory and the repository's other linked worktrees |
+| Protected files    | `opencode.json(c)`, `.opencode/`, `AGENTS.md`, `.envrc`, `.git/hooks`, `.git/config`, `.git/config.worktree`, `.git/commondir`, shell start-up files, plus the runtime's own list (`.vscode/`, `.mcp.json`, `.gitconfig`, …)                                                                                                                                                              |
+| Network            | None                                                                                                                                                                                                                                                                                                                                                                                      |
+| Devices            | A minimal `/dev`; with `gpu`, also the GPU render nodes; with `kfd`, also `/dev/kfd`                                                                                                                                                                                                                                                                                                      |
 
 ```jsonc
 {
@@ -108,15 +108,35 @@ more reviews for less time lost on misdiagnosed failures.
   logged. Until then, OpenCode could pick up a file it created, for example a new `opencode.json`.
   A file you or a reviewed unsandboxed command create while a sandboxed command runs is renamed
   too.
-- `.git/hooks` and `.git/config` are protected only when `.git` is a directory, so in a workspace
-  that is not a repository yet, a sandboxed `git init` can create hooks.
+- `.git/hooks`, `.git/config`, `.git/config.worktree` and `.git/commondir` are protected only when `.git` is a
+  directory, so in a workspace that is not a repository yet, a sandboxed `git init` can create hooks.
+- **Git worktrees.** When the workspace is the root of a linked worktree, the git directory it shares
+  with its repository is writable too, since commits write there, so a sandboxed command can change
+  any of the repository's branches, as in a main checkout. The repository's other linked worktrees
+  are writable as well, from the main checkout and from each other; the main checkout's own files are
+  not. A worktree counts only when the repository lists it and its `.git` file points back, and never
+  when it holds your home directory or is in a `denyWrite` path. This needs no trust setting.
+  - The shared `hooks`, `config`, `config.worktree` and `commondir`, and each worktree's own `config.worktree`,
+    stay read-only.
+  - So do the protected workspace files of a worktree opened this way, and the files that say which
+    git directory it uses. They block its removal, so `git worktree remove` needs `unsandboxed`.
+  - A missing one of these files that appears in such a worktree while a sandboxed command runs is
+    renamed aside too, whichever session created it.
+  - When the workspace is a submodule's root, its git directory is not made writable, so commits
+    there need `unsandboxed`.
+  - A worktree inside the workspace is writable as part of it, without those protections.
+- **OpenCode's credential files** are unreadable in the sandbox: `service.json` in OpenCode's config and
+  state directories, which holds the server's password, and `auth.json`. A `read` of one, or a `grep`
+  that would search one, is refused without a review. Provider credentials in `opencode.db` are not
+  hidden.
 - srt adds its own protected list (`.vscode/`, `.idea/`, `.mcp.json`, `.gitmodules`, shell
   start-up files, `.claude/commands`, …) relative to the OpenCode server's working directory, not
   the command's.
 
 What is not sandboxed: commands you run yourself, OpenCode's own tools (`edit`, `write`, `read`, web
-fetches), MCP tools, and shell commands Code Mode starts. Their permission requests, and every call of
-a tool outside OpenCode's built-ins, are reviewed instead.
+fetches), MCP tools, shell commands Code Mode starts, and Code Mode's own `fetch`. Their permission
+requests, and every call of a tool outside OpenCode's built-ins, are reviewed instead, except the
+edits below. `fetch` raises no request, so it reaches the network without a review.
 
 ### Project settings
 
@@ -162,13 +182,23 @@ so repeat any of them you want to keep:
 - The shell tool's description lists the project's extra writable paths and hosts.
 - The reviewer stays on in every project, and `unsandboxed` stays available.
 
-### Edits to protected files
+### Edits by file tools
+
+File tools follow the sandbox's rule: an `edit` or `external_directory` request is allowed without a
+review when a sandboxed command could write every path it names, and reviewed otherwise. OpenCode
+`deny` rules still apply. Only absolute paths are judged this way, which is how OpenCode names those
+outside the project: if you add a rule that asks about edits inside it, those are reviewed.
 
 Shell commands cannot write the protected workspace files, but OpenCode's file tools write the
 workspace without asking. A tool call that names `opencode.json(c)`, `.opencode/`, `AGENTS.md`,
-`.envrc`, `.git/hooks` or `.git/config` of the workspace therefore raises a `protected_edit`
+`.envrc`, `.git/hooks`, `.git/config`, `.git/config.worktree` or `.git/commondir` of the workspace therefore raises a `protected_edit`
 permission request first, with the whole tool input, and so does one that names a path in
-`sandbox.denyWrite`, in any workspace. That covers every tool except the readers
+`sandbox.denyWrite`, in any workspace, or any other protected path inside a writable one. Shell
+start-up files, `.gitconfig`, `.gitmodules`, `.ripgreprc` and `.mcp.json` count by name, wherever a
+writable path covers them, and `.vscode/`, `.idea/`, `.claude/commands`,
+`.claude/agents` and a nested repository's `.git/hooks` and `.git/config` where the
+sandbox runtime protects them. So does a path that a symlink leads outside every writable one, which
+OpenCode would judge by where the link is. That covers every tool except the readers
 (`read`, `grep`, `glob`, `list`, `lsp`), through a `path`, `filePath`, `file_path`, `filename`,
 `target` or `destination` argument or a patch's file headers. A tool that names its file any other
 way is not caught. The request is always reviewed unless an OpenCode rule denies it. The reviewer

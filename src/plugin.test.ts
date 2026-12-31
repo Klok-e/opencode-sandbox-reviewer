@@ -8,7 +8,7 @@ import type { RunGit } from "./git-status.js";
 import { createPlugin, createSharedReviewCounter, unsandboxedAction } from "./plugin.js";
 import { createReviewerSessions } from "./reviewer-sessions.js";
 import type { Reviewer } from "./reviewer.js";
-import type { SandboxDriver } from "./sandbox.js";
+import { hiddenFiles, type SandboxDriver } from "./sandbox.js";
 import { testProjectDirectory } from "./test-directory.js";
 
 type Hook = (event: Record<string, unknown>) => Promise<void> | void;
@@ -468,6 +468,58 @@ describe("sandbox reviewer plugin", () => {
       );
     }
     expect(host.assert).toHaveBeenCalledTimes(2);
+  });
+
+  it("lets file tools write without a review exactly where sandboxed commands may", async () => {
+    const root = testProjectDirectory();
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    const home = join(root, "home");
+    const directory = join(root, "workspace");
+    const dotfiles = join(home, "dotfiles");
+    mkdirSync(directory);
+    mkdirSync(join(dotfiles, "bash"), { recursive: true });
+    const host = fixture({
+      home,
+      directory,
+      options: { sandbox: { allowWrite: ["~/dotfiles"], denyWrite: ["~/dotfiles/waybar"] } },
+    });
+    await host.setup();
+    const evaluated = async (path: string, effect = "ask") => {
+      const event = askEvent({ action: "edit", resources: [path], effect });
+      await host.evaluate(event);
+      return event;
+    };
+    expect(await evaluated(join(dotfiles, "notes.md"))).toMatchObject({ effect: "allow" });
+    expect(await evaluated(join(dotfiles, "notes.md"), "deny")).toMatchObject({ effect: "deny" });
+    expect(host.review).not.toHaveBeenCalled();
+    await evaluated(join(home, "other.md"));
+    await evaluated(join(dotfiles, "waybar", "bar.py"));
+    expect(host.review).toHaveBeenCalledTimes(2);
+
+    await host.before({ ...shellCall(), tool: "edit", input: { path: "~/dotfiles/notes.md" } });
+    expect(host.assert).not.toHaveBeenCalled();
+    await host.before({ ...shellCall(), tool: "edit", input: { path: "~/dotfiles/bash/.bashrc" } });
+    expect(host.assert).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        action: protectedEditAction,
+        resources: [join(dotfiles, "bash", ".bashrc")],
+      }),
+    );
+  });
+
+  it("refuses reads that would show OpenCode's credential files, the reviewer's too", async () => {
+    const root = testProjectDirectory();
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    const host = fixture({ home: root });
+    await host.setup();
+    host.reviewerSessions.add("review-1", { scratch: root });
+    const [file] = hiddenFiles(root);
+    for (const sessionID of ["session-1", "review-1"]) {
+      const read = { ...shellCall(), sessionID, tool: "read", input: { path: file } };
+      await expect(host.before(read)).rejects.toThrow(/holds OpenCode credentials/);
+    }
+    await host.before({ ...shellCall(), tool: "read", input: { path: join(root, "notes.md") } });
+    expect(host.assert).not.toHaveBeenCalled();
   });
 
   it("reviews every call of an unlisted tool and skips listed ones", async () => {

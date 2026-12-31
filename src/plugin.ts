@@ -6,8 +6,10 @@ import type { Plugin } from "@opencode/plugin";
 
 import { parsePluginConfiguration, type PluginConfiguration } from "./config.js";
 import {
+  asksOnlyWritable,
   createToolReviewCheck,
   externalToolAction,
+  hiddenTarget,
   protectedEditAction,
   protectedTargets,
   writtenPaths,
@@ -28,7 +30,7 @@ import {
 } from "./reviewer-sessions.js";
 import { type ReviewRequest, sanitizeReason } from "./reviewer.js";
 import { type ReviewCounts, ReviewCountsRpc } from "./rpc.js";
-import { expandPath, type SandboxDriver } from "./sandbox.js";
+import { agentPaths, expandPath, hiddenFiles, type SandboxDriver } from "./sandbox.js";
 import {
   senderMessagesOf,
   senderSnapshot,
@@ -79,11 +81,8 @@ function quotedReason(input: string): string {
  */
 function rejectedAskMessage(input: { action: string; reason: string }): string {
   const message = `The reviewer rejected this "${input.action}" permission request: ${quotedReason(input.reason)}`;
-  if (input.action === unsandboxedAction) {
-    return `${message} The command can still run in the sandbox, without unsandboxed.`;
-  }
   if (input.action === protectedEditAction) {
-    return `${message} The file configures the agent's permissions or what runs automatically, or is write-protected in the sandbox settings; ask the user to make or authorize this change.`;
+    return `${message} The file configures the agent's permissions or what runs automatically, is write-protected in the sandbox settings, or is reached through a link that leads out of the writable paths; ask the user to make or authorize this change.`;
   }
   return message;
 }
@@ -97,6 +96,11 @@ function failedReviewMessage(input: { action: string; error: unknown }): string 
 /** The message the path guard denies with; no reviewer ran, and the target is gone. */
 function nonexistentPathMessage(input: { action: string; path: string }): string {
   return `Denied the "${input.action}" operation for ${quotedReason(input.path)} without a review: the path does not exist. Check the path and retry with one that exists.`;
+}
+
+/** The refusal of a read that would show one of OpenCode's credential files. */
+function hiddenFileMessage(path: string): string {
+  return `Refused without a review: this would show ${path}, which holds OpenCode credentials. To search around it, name a narrower path or run rg in the sandbox, where the file is unreadable.`;
 }
 
 /** The failure of a sandboxed call that created files OpenCode, git or direnv would load. */
@@ -123,13 +127,14 @@ function sandboxDescription(input: {
       : `Network access is limited to ${domains.join(", ")}.`;
   const allowWrite = [...new Set(input.allowWrite)];
   return [
-    `Commands run in a sandbox. They can read everything, but write only inside the workspace (${input.directory}), the directory in TMPDIR, a Claude Code scratchpad under /tmp/claude-<uid>, and the package caches (~/.cargo, ~/.rustup, ~/.cache, ~/.npm, pnpm and uv).`,
+    `Commands run in a sandbox. They can read everything, but write only inside the workspace (${input.directory}), the directory in TMPDIR, a Claude Code scratchpad under /tmp/claude-<uid>, the package caches (~/.cargo, ~/.rustup, ~/.cache, ~/.npm, pnpm and uv), the opencode log directory, and, when the workspace is the root of a git checkout other than a submodule, its shared git directory and the repository's other linked worktrees.`,
     ...(allowWrite.length === 0
       ? []
       : [`Your sandbox settings also make writable: ${allowWrite.join(", ")}.`]),
-    "Some files stay read-only even there: opencode.json(c), .opencode/, AGENTS.md, .envrc and .git/hooks and .git/config, and a command that creates one of them fails.",
+    "Some files stay read-only even there: opencode.json(c), .opencode/, AGENTS.md, .envrc and .git/hooks, .git/config, .git/config.worktree and .git/commondir, and a command that creates one of them fails. Remove a linked worktree with unsandboxed: true, since these files block its removal.",
     "Everything else is read-only, including the rest of the home directory and the runtime directory in XDG_RUNTIME_DIR (/run/user/<uid>), where tools such as pnpm, gpg or docker keep locks and sockets; connecting to Unix sockets of other programs is blocked too.",
     hosts,
+    "opencode commands that talk to its server, such as opencode api, need unsandboxed: true, because OpenCode's credential files are unreadable in the sandbox.",
     ...(input.gpu
       ? [
           "The GPU render nodes (/dev/dri/renderD*) are available, so Vulkan and OpenGL can use the GPU.",
@@ -596,6 +601,18 @@ export function createPlugin(
         };
       };
 
+      const sandboxAccess = () =>
+        agentPaths({ configuration: sandboxConfiguration, directory, home });
+      const protectedWrites = async (call: { tool: string; input: unknown }) => {
+        const paths = writtenPaths(call);
+        if (paths.length === 0) return [];
+        return protectedTargets({
+          directory,
+          paths: paths.map((path) => expandPath({ path, home, directory })),
+          sandbox: await sandboxAccess(),
+          denyWrite,
+        });
+      };
       const guardsMissingPath = configuration.nonexistentPath === "deny";
       const needsToolReview = createToolReviewCheck({
         unreviewedTools: configuration.unreviewedTools,
@@ -641,6 +658,20 @@ export function createPlugin(
           event.action === "shell" && event.source?.type === "tool" && event.effect === "allow";
         if (event.effect !== "ask" && !unsandboxedShell) return;
 
+        // A file tool may write without a review what a sandboxed command may.
+        // Protected files are reviewed before the call, whatever a rule says.
+        if (
+          await asksOnlyWritable({
+            action: event.action,
+            resources: event.resources,
+            sandbox: sandboxAccess,
+          })
+        ) {
+          event.effect = "allow";
+          event.message = "Sandboxed commands may write there without a review.";
+          return;
+        }
+
         // A read, external-directory, grep or glob ask whose every target is
         // missing can only end in a tool error, so it is denied before any
         // review and the requester reads which path is gone.
@@ -661,6 +692,17 @@ export function createPlugin(
         for (const [key, call] of calls) {
           if (now >= call.expiresAt) calls.delete(key);
         }
+        const hidden =
+          event.tool === "shell"
+            ? undefined
+            : await hiddenTarget({
+                tool: event.tool,
+                input: event.input,
+                directory,
+                home,
+                hidden: hiddenFiles(home),
+              });
+        if (hidden !== undefined) throw new Error(hiddenFileMessage(hidden));
         const reviewing = reviewerSessions.get(event.sessionID);
         if (reviewing !== undefined) {
           const refusal = refusedReviewerCall({ tool: event.tool, input: event.input });
@@ -683,15 +725,7 @@ export function createPlugin(
           // file there changes what runs outside the sandbox.
           // Other tools, MCP tools among them, do not ask by default, so each
           // call is reviewed unless the user listed it.
-          const paths = writtenPaths({ tool: event.tool, input: event.input });
-          const targets =
-            paths.length === 0
-              ? []
-              : await protectedTargets({
-                  directory,
-                  paths: paths.map((path) => expandPath({ path, home, directory })),
-                  denyWrite,
-                });
+          const targets = await protectedWrites(event);
           const external = await needsToolReview(event.tool);
           if (targets.length === 0 && !external) return;
           await context.permission.assert({

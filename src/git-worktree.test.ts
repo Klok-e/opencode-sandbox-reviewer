@@ -4,7 +4,7 @@ import { join } from "node:path";
 
 import { describe, expect, it, onTestFinished } from "vite-plus/test";
 
-import { worktreeCommonDirectory } from "./git-worktree.js";
+import { repositoryOf, worktreeCommonDirectory } from "./git-worktree.js";
 import { testProjectDirectory } from "./test-directory.js";
 
 const gitAvailable = spawnSync("git", ["--version"]).status === 0;
@@ -123,5 +123,50 @@ describe.skipIf(!gitAvailable)("worktreeCommonDirectory", () => {
     const { main, worktree } = repository();
     writeFileSync(join(worktree, ".git"), `${join(main, ".git", "worktrees", "linked")}\n`);
     expect(await worktreeCommonDirectory(worktree)).toBeUndefined();
+  });
+});
+
+describe.skipIf(!gitAvailable)("repositoryOf", () => {
+  it("lists the linked worktrees from the main checkout and from a worktree", async () => {
+    const { base, main, worktree } = repository();
+    const second = join(base, "second");
+    git({ cwd: main, args: ["worktree", "add", "-q", "--detach", second] });
+    const common = join(main, ".git");
+    const expected = {
+      common,
+      worktrees: [
+        { directory: worktree, gitDirectory: join(common, "worktrees", "linked"), common },
+        { directory: second, gitDirectory: join(common, "worktrees", "second"), common },
+      ],
+    };
+    expect(await repositoryOf(main)).toEqual(expected);
+    expect(await repositoryOf(worktree)).toEqual(expected);
+  });
+
+  it("leaves out a listed directory that does not point back", async () => {
+    const { base, main, worktree } = repository();
+    const victim = join(base, "victim");
+    mkdirSync(victim);
+    const forged = join(main, ".git", "worktrees", "forged");
+    mkdirSync(forged);
+    writeFileSync(join(forged, "commondir"), "../..\n");
+    writeFileSync(join(forged, "gitdir"), `${join(victim, ".git")}\n`);
+    const directories = async () =>
+      (await repositoryOf(main))?.worktrees.map(({ directory }) => directory);
+    expect(await directories()).toEqual([worktree]);
+    // A repository of its own does not point back either.
+    git({ cwd: victim, args: ["init", "-q"] });
+    expect(await directories()).toEqual([worktree]);
+    rmSync(worktree, { recursive: true });
+    expect(await directories()).toEqual([]);
+  });
+
+  it("finds none for a directory without a repository or with a symlinked .git", async () => {
+    const { base, main } = repository();
+    expect(await repositoryOf(base)).toBeUndefined();
+    const forged = join(base, "forged");
+    mkdirSync(forged);
+    symlinkSync(join(main, ".git"), join(forged, ".git"));
+    expect(await repositoryOf(forged)).toBeUndefined();
   });
 });

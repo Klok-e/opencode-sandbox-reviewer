@@ -1,4 +1,4 @@
-import { lstat, readFile, realpath } from "node:fs/promises";
+import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 
 const gitFilePrefix = "gitdir: ";
@@ -6,15 +6,70 @@ const gitFilePrefix = "gitdir: ";
 /** Far above any path; keeps a planted link file from filling the memory. */
 const maxLinkBytes = 64 * 1_024;
 
+/** A linked worktree its repository names back. Every path is a real one. */
+export type LinkedWorktree = {
+  directory: string;
+  /** Its own git directory, `<common>/worktrees/<name>`. */
+  gitDirectory: string;
+  /** The git directory it shares with its repository. */
+  common: string;
+};
+
 /**
  * The real path of the git directory a linked worktree shares with its
- * repository, or `undefined` when `directory` is not the root of one. Any
- * directory can ship a `.git` file naming someone else's repository, so the
+ * repository, or `undefined` when `directory` is not the root of one.
+ */
+export async function worktreeCommonDirectory(directory: string): Promise<string | undefined> {
+  return (await linkedWorktree(directory))?.common;
+}
+
+/**
+ * The repository whose main checkout or linked worktree `directory` is the
+ * root of, with every linked worktree that verifies, the workspace included.
+ * An entry the repository lists but whose directory does not point back, or is
+ * gone, is left out: sandboxed commands can write the list. Never throws.
+ */
+export async function repositoryOf(
+  directory: string,
+): Promise<{ common: string; worktrees: LinkedWorktree[] } | undefined> {
+  const common = (await worktreeCommonDirectory(directory)) ?? (await mainGitDirectory(directory));
+  if (common === undefined) return undefined;
+  const listed = join(common, "worktrees");
+  const names = await readdir(listed).catch(() => []);
+  const worktrees = await Promise.all(
+    names.toSorted().map(async (name) => {
+      try {
+        const gitFile = resolve(
+          join(listed, name),
+          await readLinkFile(join(listed, name, "gitdir")),
+        );
+        const worktree = await linkedWorktree(dirname(gitFile));
+        return worktree?.common === common ? worktree : undefined;
+      } catch {
+        return undefined;
+      }
+    }),
+  );
+  return { common, worktrees: worktrees.filter((worktree) => worktree !== undefined) };
+}
+
+/** A main checkout's own `.git` directory; one that is a symlink counts as none. */
+async function mainGitDirectory(directory: string): Promise<string | undefined> {
+  try {
+    const path = join(await realpath(directory), ".git");
+    return (await lstat(path)).isDirectory() ? path : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Any directory can ship a `.git` file naming someone else's repository, so the
  * repository must name the worktree back, from its own `worktrees` directory.
  * Git is not run: it would load the configuration of an unverified directory.
  * Never throws.
  */
-export async function worktreeCommonDirectory(directory: string): Promise<string | undefined> {
+async function linkedWorktree(directory: string): Promise<LinkedWorktree | undefined> {
   try {
     const root = await realpath(directory);
     const gitFile = join(root, ".git");
@@ -28,7 +83,7 @@ export async function worktreeCommonDirectory(directory: string): Promise<string
     const back = await realpath(
       resolve(gitDirectory, await readLinkFile(join(gitDirectory, "gitdir"))),
     );
-    return back === gitFile ? common : undefined;
+    return back === gitFile ? { directory: root, gitDirectory, common } : undefined;
   } catch {
     return undefined;
   }

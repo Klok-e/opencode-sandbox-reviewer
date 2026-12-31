@@ -6,18 +6,22 @@ import { promisify } from "node:util";
 import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 
 import {
+  agentPaths,
   createCommandTracker,
   ensureSandboxTmp,
   expandPath,
   quarantineCreated,
   readOnlyCommand,
   readOnlyPaths,
+  realOrNearest,
   reviewerScratchRoot,
   sandboxDevices,
   sandboxPaths,
   shellQuote,
+  unreadablePaths,
   withDevices,
   wrapperScript,
+  writeAccess,
 } from "./sandbox.js";
 import { testProjectDirectory } from "./test-directory.js";
 
@@ -158,7 +162,9 @@ describe("sandboxPaths", () => {
     const directory = testDirectory();
     const home = join(directory, "home");
     const git = join(directory, ".git");
-    const gitPaths = [join(git, "hooks"), join(git, "config")];
+    const gitPaths = ["hooks", "config", "config.worktree", "commondir"].map((name) =>
+      join(git, name),
+    );
     const read = async () => {
       const paths = await sandboxPaths({ directory, home, configuration });
       return [...paths.denyWrite, ...paths.missing];
@@ -171,9 +177,213 @@ describe("sandboxPaths", () => {
     await rm(git);
     await mkdir(join(git, "hooks"), { recursive: true });
     await writeFile(join(git, "config"), "");
+    await writeFile(join(git, "config.worktree"), "");
+    await writeFile(join(git, "commondir"), "");
     expect((await sandboxPaths({ directory, home, configuration })).denyWrite).toEqual(
       expect.arrayContaining(gitPaths),
     );
+  });
+});
+
+/** A linked worktree as git lays it out, without running git. */
+async function addWorktree(input: { common: string; name: string; worktree: string }) {
+  const { common, name, worktree } = input;
+  const own = join(common, "worktrees", name);
+  await Promise.all([own, worktree].map((path) => mkdir(path, { recursive: true })));
+  await writeFile(join(worktree, ".git"), `gitdir: ${own}\n`);
+  await writeFile(join(own, "commondir"), "../..\n");
+  await writeFile(join(own, "gitdir"), `${join(worktree, ".git")}\n`);
+  return own;
+}
+
+describe("sandboxPaths of a repository with linked worktrees", () => {
+  it("opens a worktree's shared git directory but not what makes git run commands", async () => {
+    const root = testDirectory();
+    const common = join(root, "main", ".git");
+    const directory = join(root, "linked");
+    const own = await addWorktree({ common, name: "linked", worktree: directory });
+    await mkdir(join(common, "hooks"));
+    await writeFile(join(common, "config"), "");
+    const paths = await sandboxPaths({ directory, home: join(root, "home"), configuration });
+    expect(paths.allowWrite).toEqual([directory, common]);
+    expect(paths.denyWrite).toEqual([
+      join(common, "hooks"),
+      join(common, "config"),
+      join(directory, ".git"),
+      join(own, "commondir"),
+      join(own, "gitdir"),
+    ]);
+    expect(paths.missing).toEqual(
+      expect.arrayContaining([join(common, "config.worktree"), join(own, "config.worktree")]),
+    );
+  });
+
+  it("opens the other worktrees outside the workspace, with their protected files", async () => {
+    const root = testDirectory();
+    const directory = join(root, "main");
+    const common = join(directory, ".git");
+    const outside = join(root, "outside");
+    const inside = join(directory, "trees", "inside");
+    await addWorktree({ common, name: "outside", worktree: outside });
+    await addWorktree({ common, name: "inside", worktree: inside });
+    await writeFile(join(outside, "AGENTS.md"), "");
+    await writeFile(join(inside, "AGENTS.md"), "");
+    const paths = await sandboxPaths({ directory, home: join(root, "home"), configuration });
+    expect(paths.allowWrite).toEqual([directory, outside]);
+    expect(paths.denyWrite).toContain(join(outside, "AGENTS.md"));
+    expect(paths.denyWrite).toContain(join(outside, ".git"));
+    expect(paths.missing).toContain(join(outside, ".opencode"));
+    // Already writable with the workspace, so it stays removable.
+    expect(paths.denyWrite).not.toContain(join(inside, "AGENTS.md"));
+    expect(paths.denyWrite).not.toContain(join(inside, ".git"));
+  });
+
+  it("protects the same files when the workspace is opened through a symlink", async () => {
+    const root = testDirectory();
+    const main = join(root, "main");
+    const common = join(main, ".git");
+    const linked = join(root, "linked");
+    const own = await addWorktree({ common, name: "linked", worktree: linked });
+    const home = join(root, "home");
+    const through = async (target: string) => {
+      const directory = join(root, `link-to-${target}`);
+      await symlink(join(root, target), directory);
+      const { denyWrite } = await sandboxPaths({ directory, home, configuration });
+      return denyWrite;
+    };
+    const pointers = [join(linked, ".git"), join(own, "commondir"), join(own, "gitdir")];
+    expect(await through("main")).toEqual(expect.arrayContaining(pointers));
+    expect(await through("linked")).toEqual(expect.arrayContaining(pointers));
+  });
+
+  it("opens the git directory of a bare repository from its worktree, and none of a submodule", async () => {
+    const root = testDirectory();
+    const home = join(root, "home");
+    const bare = join(root, "bare.git");
+    const directory = join(root, "tree");
+    await addWorktree({ common: bare, name: "tree", worktree: directory });
+    expect((await sandboxPaths({ directory, home, configuration })).allowWrite).toEqual([
+      directory,
+      bare,
+    ]);
+    const submodule = join(root, "sub");
+    await mkdir(join(root, ".git", "modules", "sub"), { recursive: true });
+    await mkdir(submodule);
+    await writeFile(join(submodule, ".git"), "gitdir: ../.git/modules/sub\n");
+    expect((await sandboxPaths({ directory: submodule, home, configuration })).allowWrite).toEqual([
+      submodule,
+    ]);
+  });
+
+  it("opens a nested worktree with the outer one, and protects the files of both", async () => {
+    const root = testDirectory();
+    const directory = join(root, "main");
+    const common = join(directory, ".git");
+    const outer = join(root, "outer");
+    const inner = join(outer, "trees", "inner");
+    // Listed before the outer one.
+    await addWorktree({ common, name: "a-inner", worktree: inner });
+    await addWorktree({ common, name: "b-outer", worktree: outer });
+    await Promise.all([inner, outer].map((path) => writeFile(join(path, "AGENTS.md"), "")));
+    const paths = await sandboxPaths({ directory, home: join(root, "home"), configuration });
+    expect(paths.allowWrite).toEqual([directory, outer]);
+    expect(paths.denyWrite).toEqual(
+      expect.arrayContaining([join(inner, "AGENTS.md"), join(outer, "AGENTS.md")]),
+    );
+  });
+
+  it("adds no worktree in a directory the sandbox runtime keeps writable", async () => {
+    const root = testDirectory();
+    vi.stubEnv("CLAUDE_CODE_TMPDIR", join(root, "runtime-tmp"));
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+    const directory = join(root, "main");
+    const worktree = join(root, "runtime-tmp", "tree");
+    await addWorktree({ common: join(directory, ".git"), name: "tree", worktree });
+    const paths = await sandboxPaths({ directory, home: join(root, "home"), configuration });
+    expect(paths.allowWrite).toEqual([directory]);
+  });
+
+  it("opens no worktree that is denied or holds the home directory", async () => {
+    const root = testDirectory();
+    const directory = join(root, "main");
+    const common = join(directory, ".git");
+    const denied = join(root, "denied");
+    const holder = join(root, "holder");
+    await addWorktree({ common, name: "denied", worktree: denied });
+    await addWorktree({ common, name: "holder", worktree: holder });
+    const home = join(holder, "home");
+    await mkdir(home);
+    const paths = await sandboxPaths({
+      directory,
+      home,
+      configuration: { ...configuration, denyWrite: [denied] },
+    });
+    expect(paths.allowWrite).toEqual([directory]);
+  });
+});
+
+describe("writeAccess", () => {
+  it("protects the runtime's own paths near the server and the command scripts", async () => {
+    const root = testDirectory();
+    const runtime = join(root, "run");
+    vi.spyOn(process, "cwd").mockReturnValue(root);
+    vi.stubEnv("XDG_RUNTIME_DIR", runtime);
+    onTestFinished(() => {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+    });
+    const paths = await agentPaths({
+      directory: root,
+      home: join(root, "home"),
+      configuration,
+    });
+    const access = (path: string) => writeAccess({ path: join(root, path), paths });
+    expect(await access(join(".vscode", "tasks.json"))).toBe("protected");
+    expect(await access(join("project", ".claude", "commands", "a.md"))).toBe("protected");
+    expect(await access(join("project", ".git", "hooks", "pre-commit"))).toBe("protected");
+    expect(await access(join("project", ".git", "config"))).toBe("protected");
+    expect(await access(join("project", ".git", "description"))).toBe("writable");
+    expect(await access(join("project", ".claude", "notes.md"))).toBe("writable");
+    // Deeper than the runtime looks, so a sandboxed command can write it.
+    expect(await access(join("a", "b", ".vscode", "tasks.json"))).toBe("writable");
+    expect(await access(join("shell", ".zshenv"))).toBe("protected");
+    const script = join("run", `opencode-sandbox-reviewer-${process.pid}`, "call-1", "bash");
+    expect(await access(script)).toBe("protected");
+  });
+});
+
+describe("unreadablePaths", () => {
+  it("lists the scripts and the credential files that exist", async () => {
+    const root = testDirectory();
+    for (const name of ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"]) {
+      vi.stubEnv(name, "");
+    }
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+    const state = join(root, ".local", "state", "opencode");
+    const config = join(root, ".config", "opencode");
+    await Promise.all([state, config].map((path) => mkdir(path, { recursive: true })));
+    const files = [join(config, "service.json"), join(state, "service.json")];
+    await Promise.all(files.map((path) => writeFile(path, "{}")));
+    expect(await unreadablePaths({ root: "/scripts", home: root })).toEqual(["/scripts", ...files]);
+  });
+});
+
+describe("realOrNearest", () => {
+  it("follows a symlink to a missing file, and stops at a loop", async () => {
+    const root = testDirectory();
+    await mkdir(join(root, "real"));
+    await symlink(join("real", "new.txt"), join(root, "dangling"));
+    await symlink("real", join(root, "directory"));
+    await symlink("loop", join(root, "loop"));
+    expect(await realOrNearest(join(root, "dangling"))).toBe(join(root, "real", "new.txt"));
+    expect(await realOrNearest(join(root, "directory", "a", "b"))).toBe(
+      join(root, "real", "a", "b"),
+    );
+    expect(await realOrNearest(join(root, "loop"))).toBe(join(root, "loop"));
   });
 });
 
