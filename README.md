@@ -131,7 +131,8 @@ more reviews for less time lost on misdiagnosed failures.
   hidden.
 - srt adds its own protected list (`.vscode/`, `.idea/`, `.mcp.json`, `.gitmodules`, shell
   start-up files, `.claude/commands`, …) relative to the OpenCode server's working directory, not
-  the command's.
+  the command's. For a missing one it keeps an empty placeholder on disk while any sandbox runs,
+  which the plugin does not take for a file the command created.
 
 What is not sandboxed: commands you run yourself, OpenCode's own tools (`edit`, `write`, `read`, web
 fetches), MCP tools, shell commands Code Mode starts, and Code Mode's own `fetch`. Their permission

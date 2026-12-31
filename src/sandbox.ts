@@ -353,6 +353,17 @@ async function linkExists(path: string): Promise<boolean> {
   }
 }
 
+/** The `paths` that none of `binds`, which are real paths, is mounted on. */
+async function withoutBinds(input: {
+  paths: readonly string[];
+  binds: ReadonlySet<string>;
+}): Promise<string[]> {
+  const real = await Promise.all(input.paths.map((path) => realOrNearest(path)));
+  return input.paths.filter(
+    (path, index) => !input.binds.has(path) && !input.binds.has(real[index] as string),
+  );
+}
+
 /**
  * Renames aside each of `paths` that exists now: protected paths that were
  * missing when a sandboxed command started, so whatever that command created
@@ -523,6 +534,46 @@ function unexpectedSandboxCommandLine(): never {
 }
 
 /**
+ * bwrap's own options in srt's `<shell> -c <line>`: the words before the `--`
+ * that starts the command. `undefined` when it does not have that shape.
+ */
+function bwrapOptions(
+  argv: readonly string[],
+): { line: string; options: { word: string; end: number }[] } | undefined {
+  const [, flag, line] = argv;
+  if (argv.length !== 3 || flag !== "-c" || line === undefined) return undefined;
+  try {
+    const words = shellWords(line);
+    const separator = words.findIndex(({ word }) => word === "--");
+    return separator === -1 ? undefined : { line, options: words.slice(0, separator) };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The paths srt's command line binds read-only, so its command cannot have
+ * created them: a file there is the empty placeholder srt keeps for a missing
+ * path it protects, until no sandbox runs. srt passes a long list of mounts
+ * through a file it names after `srt-args`. An unknown shape gives none.
+ */
+export async function readOnlyBinds(argv: readonly string[]): Promise<Set<string>> {
+  const words = bwrapOptions(argv)?.options.map(({ word }) => word) ?? [];
+  const named = words.indexOf("srt-args");
+  const file = named === -1 ? undefined : words[named + 1];
+  const mounts =
+    file === undefined ? [] : (await readFile(file, "utf8").catch(() => "")).split("\0");
+  const binds = new Set<string>();
+  for (const list of [words, mounts]) {
+    for (const [index, word] of list.entries()) {
+      const destination = list[index + 2];
+      if (word === "--ro-bind" && destination) binds.add(destination);
+    }
+  }
+  return binds;
+}
+
+/**
  * The sandboxed command line with `devices` bound into the sandbox's `/dev`.
  * srt mounts a minimal `/dev` and has no setting for devices, so the binds go
  * into its bwrap command line, `<shell> -c <line>`, right after its
@@ -535,18 +586,10 @@ export function withDevices(input: {
   devices: readonly string[];
 }): string[] {
   if (input.devices.length === 0) return [...input.argv];
-  const [shell, flag, line] = input.argv;
-  if (input.argv.length !== 3 || shell === undefined || flag !== "-c" || line === undefined) {
-    return unexpectedSandboxCommandLine();
-  }
-  let words: { word: string; end: number }[];
-  try {
-    words = shellWords(line);
-  } catch {
-    return unexpectedSandboxCommandLine();
-  }
-  const separator = words.findIndex(({ word }) => word === "--");
-  const options = separator === -1 ? [] : words.slice(0, separator);
+  const [shell] = input.argv;
+  const parsed = bwrapOptions(input.argv);
+  if (shell === undefined || parsed === undefined) return unexpectedSandboxCommandLine();
+  const { line, options } = parsed;
   const at = options.findIndex(
     ({ word }, index) =>
       word === "--dev" &&
@@ -558,7 +601,7 @@ export function withDevices(input: {
   const binds = input.devices
     .map((device) => ` --dev-bind ${shellQuote(device)} ${shellQuote(device)}`)
     .join("");
-  return [shell, flag, `${line.slice(0, mount.end)}${binds}${line.slice(mount.end)}`];
+  return [shell, "-c", `${line.slice(0, mount.end)}${binds}${line.slice(mount.end)}`];
 }
 
 /** A string as one single-quoted POSIX shell word. */
@@ -993,7 +1036,9 @@ export function createSandboxDriver(): SandboxDriver {
       // From here on the wrap counts, so it must reach the tracker.
       let directory: string;
       let sandboxed: string[];
+      let creatable: string[];
       try {
+        creatable = await withoutBinds({ paths: paths.missing, binds: await readOnlyBinds(argv) });
         const devices =
           readOnly === undefined
             ? await sandboxDevices({ configuration: input.configuration })
@@ -1010,7 +1055,7 @@ export function createSandboxDriver(): SandboxDriver {
         throw error;
       }
       const pidFile = join(directory, "pid");
-      const quarantine = () => quarantineCreated({ paths: paths.missing });
+      const quarantine = () => quarantineCreated({ paths: creatable });
       const tracked = commands.track({
         directory,
         pidFile,

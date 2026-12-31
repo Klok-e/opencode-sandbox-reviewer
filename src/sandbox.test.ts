@@ -11,6 +11,7 @@ import {
   ensureSandboxTmp,
   expandPath,
   quarantineCreated,
+  readOnlyBinds,
   readOnlyCommand,
   readOnlyPaths,
   realOrNearest,
@@ -449,6 +450,30 @@ describe("sandboxDevices", () => {
     expect(await sandboxDevices({ configuration: { gpu: false, kfd: false }, directory })).toEqual(
       [],
     );
+  });
+});
+
+describe("readOnlyBinds", () => {
+  it("reads the read-only binds of the sandbox, not of the command", async () => {
+    const line =
+      "bwrap --ro-bind / / --bind /w /w --ro-bind /dev/null '/w/a b/.git/hooks' -- /bin/sh -c x --ro-bind /dev/null /w/AGENTS.md";
+    expect([...(await readOnlyBinds(["/bin/sh", "-c", line]))]).toEqual(["/", "/w/a b/.git/hooks"]);
+  });
+
+  it("reads the mounts srt passes through a file", async () => {
+    const file = join(testDirectory(), "mounts");
+    await writeFile(
+      file,
+      ["--bind", "/w", "/w", "--ro-bind", "/dev/null", "/w/.git/config", ""].join("\0"),
+    );
+    const line = `/bin/sh -c 'exec 9<"$1" && shift && exec "$@"' srt-args ${file} bwrap --args 9 -- true`;
+    expect([...(await readOnlyBinds(["/bin/sh", "-c", line]))]).toEqual(["/w/.git/config"]);
+  });
+
+  it("gives none for a command line of another shape", async () => {
+    for (const argv of [["bwrap", "--ro-bind", "/", "/"], ["/bin/sh", "-c", "bwrap 'open"], []]) {
+      expect((await readOnlyBinds(argv)).size).toBe(0);
+    }
   });
 });
 
